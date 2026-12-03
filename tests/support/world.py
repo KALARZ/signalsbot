@@ -23,7 +23,15 @@ from ksb.core.enums import (
     TimeInForce,
 )
 from ksb.core.ids import client_order_id
-from ksb.db.models import CapitalEvent, Notification, Order, Position, RiskDecision, SignalRecord
+from ksb.db.models import (
+    CapitalEvent,
+    EquitySnapshot,
+    Notification,
+    Order,
+    Position,
+    RiskDecision,
+    SignalRecord,
+)
 from ksb.db.session import Database
 from ksb.execution.engine import ExecutionEngine
 from ksb.execution.health import ExchangeHealth, MonitoredAdapter, RulesBook
@@ -203,6 +211,27 @@ class World:
         position_id = self.prepare_entry(**kwargs)
         self.engine.execute_entry(position_id)
         return position_id
+
+    def add_snapshot(self, *, ago: timedelta, equity: str, high: str | None = None) -> None:
+        """An earlier equity snapshot. The world's deposit is moved before it, or it would
+        count as money coming in after the snapshot."""
+        with self.db.transaction() as s:
+            for event in s.query(CapitalEvent).all():
+                event.ts = self.clock.now() - timedelta(days=30)
+            s.add(
+                EquitySnapshot(
+                    mode=MODE,
+                    ts=self.clock.now() - ago,
+                    source="test",
+                    equity=D(equity),
+                    cash=D(equity),
+                    positions_value=D(0),
+                    unrealized_pnl=D(0),
+                    realized_pnl_total=D(0),
+                    high_water_mark=D(high or equity),
+                    drawdown_pct=D(0),
+                )
+            )
 
     # ------------------------------------------------------------------ inspection
 

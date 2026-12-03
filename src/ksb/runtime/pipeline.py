@@ -15,18 +15,18 @@ database that cannot be reached stops the pass: nothing could be recorded.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
-from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ksb.config.settings import RiskLimits, Settings
 from ksb.core.enums import Action, CloseReason, PositionStatus, Priority, SignalStatus
 from ksb.core.timeutil import Clock
 from ksb.db.models import Position, SignalRecord
-from ksb.db.session import Database
+from ksb.db.session import DATABASE_DOWN, Database
 from ksb.execution.adapters.base import BrokerAdapter, ExchangeError
 from ksb.execution.engine import ExecutionEngine
 from ksb.observability import messages
@@ -37,7 +37,6 @@ from ksb.risk.manager import Decision, DecisionKind, Gate, MarketView, RiskManag
 from ksb.validation.validator import SignalValidator
 
 BATCH = 20
-DATABASE_DOWN = (OperationalError, InterfaceError, PoolTimeout)
 SLOT_TAKEN = "c'è già una posizione della strategia"
 
 
@@ -67,8 +66,14 @@ class SignalPipeline:
         # at once instead of waiting for the next periodic run, then clears it.
         self.reconcile_needed = False
 
-    def run(self, gate: Gate, limits: RiskLimits) -> int:
-        """Process the pending signals. Returns how many were decided."""
+    def run(self, gate: Gate | Callable[[], Gate], limits: RiskLimits) -> int:
+        """Process the pending signals. Returns how many were decided.
+
+        A callable ``gate`` is asked again before each signal, so a breaker that
+        opens half-way through the batch holds back the signals after it. After a
+        failure that leaves an order unsure the batch stops: the rest waits for
+        the reconciliation.
+        """
         with self.db.transaction() as s:
             ids = list(
                 s.scalars(
@@ -81,8 +86,11 @@ class SignalPipeline:
             )
         decided = 0
         for signal_id in ids:
+            if self.reconcile_needed:
+                break
+            current = gate() if callable(gate) else gate
             try:
-                decided += self.process(signal_id, gate, limits)
+                decided += self.process(signal_id, current, limits)
             except DATABASE_DOWN:
                 raise
             except Exception:

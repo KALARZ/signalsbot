@@ -233,6 +233,31 @@ def test_engine_failing_after_the_fill_is_repaired_by_reconciliation(
     assert world.exchange.count("place") == 2  # the entry once, then the stop
 
 
+def test_after_an_unsure_order_the_rest_of_the_batch_waits_for_reconciliation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = world.store_signal()
+    behind = world.store_signal(symbol=ETH, price="3000", stop_loss="2940")
+    monkeypatch.setattr(world.engine, "protect", _boom)
+
+    assert _run(world) == 1
+
+    assert world.signal_record(first).status is SignalStatus.ERROR
+    assert world.signal_record(behind).status is SignalStatus.RECEIVED
+    assert world.exchange.count("place") == 1  # only the first entry
+
+
+def test_the_gate_is_asked_again_before_each_signal(world: World) -> None:
+    first = world.store_signal()
+    second = world.store_signal(symbol=ETH, price="3000", stop_loss="2940")
+    gates = iter([Gate(), Gate(exchange_ok=False)])
+
+    assert world.pipeline.run(lambda: next(gates), world.settings.risk_limits) == 2
+
+    assert world.signal_record(first).status is SignalStatus.PROCESSED
+    assert world.signal_record(second).status_reason == "troppi errori dall'exchange"
+
+
 def test_an_unreachable_database_stops_the_pass_and_keeps_the_signal(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

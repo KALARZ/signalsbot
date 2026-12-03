@@ -197,6 +197,10 @@ class RulesBook:
                 if not self._rules:
                     raise
 
+    def missing(self, symbols: Iterable[str]) -> list[str]:
+        """Symbols without rules in the cache (never loaded, or not listed by the exchange)."""
+        return sorted(set(symbols) - set(self._rules))
+
     def mark_stale(self) -> None:
         """Reload at the next ``refresh_if_stale`` (e.g. after a filter rejection)."""
         self._loaded_at = None

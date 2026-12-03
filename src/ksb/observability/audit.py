@@ -43,6 +43,17 @@ def record_event(
     session.add(event)
 
 
+def throttled(session: Session, throttle_key: str, now: datetime) -> bool:
+    """True if a message with this key was queued in the last 10 minutes."""
+    recent = session.scalars(
+        select(Notification.id)
+        .where(Notification.throttle_key == throttle_key)
+        .where(Notification.created_at >= now - THROTTLE_WINDOW)
+        .limit(1)
+    ).first()
+    return recent is not None
+
+
 def notify(
     session: Session,
     *,
@@ -51,26 +62,23 @@ def notify(
     body: str,
     now: datetime,
     throttle_key: str | None = None,
+    sent_at: datetime | None = None,
 ) -> bool:
     """Queue a Telegram message. With ``throttle_key``, repeats within 10 minutes are dropped.
 
+    ``sent_at`` records a message already delivered another way (the guardian's
+    direct alerts), so the telegram process does not send it twice.
     Returns False when the message was throttled.
     """
-    if throttle_key is not None:
-        recent = session.scalars(
-            select(Notification.id)
-            .where(Notification.throttle_key == throttle_key)
-            .where(Notification.created_at >= now - THROTTLE_WINDOW)
-            .limit(1)
-        ).first()
-        if recent is not None:
-            return False
+    if throttle_key is not None and throttled(session, throttle_key, now):
+        return False
     session.add(
         Notification(
             priority=priority,
             kind=kind,
             body=body,
-            status=NotificationStatus.PENDING,
+            status=NotificationStatus.PENDING if sent_at is None else NotificationStatus.SENT,
+            sent_at=sent_at,
             throttle_key=throttle_key,
             created_at=now,
         )

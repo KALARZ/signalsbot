@@ -7,10 +7,16 @@ from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event, select
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
 from ksb.core.enums import Mode
 from ksb.db.models import Base, SystemState
+
+# The database cannot be reached (or is overloaded): nothing can be saved, and the
+# same operation may well work a moment later. Every other error is a fault.
+DATABASE_DOWN = (OperationalError, InterfaceError, PoolTimeout)
 
 
 def make_engine(url: str, **kwargs: Any) -> Engine:

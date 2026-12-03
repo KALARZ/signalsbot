@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 
@@ -49,3 +49,21 @@ class SystemClock:
     def sleep(self, seconds: float) -> None:
         if seconds > 0:
             time.sleep(seconds)
+
+
+class Every:
+    """A job to run every ``seconds``: due at the first look, then once per period."""
+
+    def __init__(self, seconds: float) -> None:
+        self.period = timedelta(seconds=seconds)
+        self.last: datetime | None = None
+
+    def due(self, now: datetime) -> bool:
+        return self.last is None or now - self.last >= self.period
+
+    def done(self, now: datetime) -> None:
+        self.last = now
+
+    def since(self, now: datetime) -> float | None:
+        """Seconds since the last run, or None if it never ran."""
+        return None if self.last is None else (now - self.last).total_seconds()

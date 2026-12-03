@@ -209,6 +209,13 @@ def missing_risk_decision(mode: Mode, symbol: str, position_id: int) -> str:
     )
 
 
+HALT_KINDS = {
+    "daily": "perdita su 24 ore",
+    "weekly": "perdita su 7 giorni",
+    "drawdown": "drawdown dal massimo",
+}
+
+
 def kill_switch(mode: Mode, what: str, loss_pct: Decimal, until: datetime | None) -> str:
     end = f" fino al {local_time(until)}" if until is not None else ": sblocco solo manuale"
     return (
@@ -224,8 +231,68 @@ def circuit_breaker(mode: Mode, errors: int, minutes: int) -> str:
     )
 
 
+def exchange_banned(mode: Mode, minutes: int) -> str:
+    return (
+        f"{tag(mode)} · 🛑 L'exchange ha bloccato le richieste del bot (troppe richieste): "
+        f"niente nuovi ingressi per almeno {minutes} minuti."
+    )
+
+
+STEP_NAMES = {
+    "rules": "regole dei simboli",
+    "reconcile": "riconciliazione",
+    "signals": "elaborazione dei segnali",
+    "orders": "controllo degli ordini",
+    "equity": "calcolo dell'equity",
+    "alerts": "allarmi",
+    "heartbeat": "segnale di vita",
+}
+
+
+def engine_error(mode: Mode, step: str, *, entries_held: bool) -> str:
+    after = (
+        " Nuovi ingressi sospesi finché la riconciliazione non conferma lo stato."
+        if entries_held
+        else ""
+    )
+    return (
+        f"{tag(mode)} · 🛑 Errore interno dell'engine ({STEP_NAMES.get(step, step)}).{after} "
+        "Dettagli nei log."
+    )
+
+
+def reconcile_incomplete(mode: Mode, minutes: int, problems: list[str]) -> str:
+    detail = f" {problems[0]}." if problems else ""
+    return (
+        f"{tag(mode)} · ⚠️ Riconciliazione incompleta da {minutes} minuti: nuovi ingressi "
+        f"bloccati.{detail}"
+    )
+
+
+def startup_refused(mode: Mode, reason: str) -> str:
+    return f"{tag(mode)} · 🛑 Engine non avviato: {reason}."
+
+
 def engine_silent(mode: Mode, seconds: int) -> str:
     return f"{tag(mode)} · ⚠️ L'engine non dà segni di vita da {seconds} secondi."
+
+
+def engine_back(mode: Mode) -> str:
+    return f"{tag(mode)} · ✅ L'engine è di nuovo attivo."
+
+
+def guardian_blind(mode: Mode, seconds: int) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ Il guardian non riesce a valutare le posizioni da {seconds} secondi: "
+        "i limiti di perdita non vengono controllati in modo indipendente."
+    )
+
+
+def guardian_error(mode: Mode) -> str:
+    return (
+        f"{tag(mode)} · 🛑 Errore interno del guardian: i limiti di perdita non vengono "
+        "controllati in modo indipendente. Dettagli nei log."
+    )
 
 
 def database_down(mode: Mode, seconds: int) -> str:
@@ -233,3 +300,7 @@ def database_down(mode: Mode, seconds: int) -> str:
         f"{tag(mode)} · 🛑 Database irraggiungibile da {seconds} secondi: "
         "ingressi cancellati, le posizioni restano protette dagli stop."
     )
+
+
+def database_back(mode: Mode, seconds: int) -> str:
+    return f"{tag(mode)} · ✅ Database di nuovo raggiungibile, dopo {seconds} secondi."
