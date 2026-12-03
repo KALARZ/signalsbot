@@ -1,0 +1,13 @@
+{
+  "signal_id": "a91f3c07-5d2e-4b8e-9c61-0f2d7e4b1a55",
+  "source": "provider:example",
+  "strategy": "provider-example-swing",
+  "symbol": "ETH/USDC",
+  "action": "buy",
+  "order_type": "limit",
+  "price": "3050.00",
+  "stop_loss": "2950.00",
+  "trailing_stop_pct": "2.5",
+  "timeframe": "1h",
+  "timestamp": "2026-12-03T10:00:03Z"
+}

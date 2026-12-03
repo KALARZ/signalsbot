@@ -1,0 +1,9 @@
+{
+  "signal_id": "trend_ema_adx:BTC/USDC:4h:20261205T120000Z:close",
+  "source": "internal",
+  "strategy": "trend_ema_adx",
+  "symbol": "BTC/USDC",
+  "action": "close",
+  "timeframe": "4h",
+  "timestamp": "2026-12-05T12:00:00Z"
+}

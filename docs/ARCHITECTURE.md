@@ -1,0 +1,598 @@
+# Architettura
+
+Versione 0.1 (Fase 1), 3 dicembre 2026. Da approvare prima di iniziare la Fase 2.
+
+Documenti collegati: [formato del segnale](SIGNAL_SPEC.md), [database](DATABASE.md).
+
+## 1. Priorità e principi
+
+L'ordine delle priorità è **sicurezza del capitale > correttezza dell'esecuzione > rendimento**.
+Ne derivano sette regole che valgono per tutto il sistema:
+
+1. **Fail-closed.** Se un controllo non si può fare (database irraggiungibile, prezzo mancante,
+   stato incoerente) non si aprono posizioni. Uscite e riduzioni di rischio restano sempre permesse.
+2. **Lo stop sta sull'exchange.** Ogni posizione aperta ha uno stop loss che risiede su Binance, non
+   nel bot: se bot, VPS o rete si fermano, lo stop continua a proteggere la posizione.
+3. **Prima si salva, poi si invia.** Ogni ordine viene scritto nel database con il suo
+   `client_order_id` prima di essere inviato. Un ordine "inviato ma senza risposta" si ritrova
+   sempre e non viene mai duplicato.
+4. **Un solo scrittore di ordini.** Solo l'Execution Engine invia ordini, uno alla volta. Il
+   guardian può soltanto cancellare ordini d'ingresso.
+5. **Riconciliare prima di operare.** All'avvio e a intervalli regolari lo stato locale viene
+   confrontato con quello reale dell'exchange. Finché i due non coincidono, niente nuovi ingressi.
+6. **Stesso codice in backtest e live.** Strategie e calcolo della size sono le stesse classi nei
+   due ambienti.
+7. **Paper di default.** Il live si attiva solo con doppia conferma e dopo i controlli pre-live.
+
+## 2. Decisioni concordate
+
+| Tema | Decisione |
+|---|---|
+| Mercato | Crypto, **solo spot, solo long** |
+| Exchange | Binance; residente UE |
+| Valuta di quotazione | USDC o EUR: in UE le coppie in USDT di solito non sono disponibili (da verificare sul tuo conto, vedi §12) |
+| Capitale | conto piccolo; l'importo sta solo nella configurazione del server, non nel repository |
+| Timeframe | 1h, 4h, 1d |
+| Simboli | paniere fisso di 5–8 coin liquide, scelto in Fase 4 |
+| Rischio per trade | 1% (0,5% nel primo periodo live, se vuoi) |
+| Kill switch | perdita del 3% su 24 ore o del 6% su 7 giorni |
+| Blocco totale | −15% dal massimo dell'equity, ripartenza solo manuale |
+| Rischio aperto totale | massimo 3% |
+| Reazione del kill switch | (A) blocca i nuovi ingressi e cancella quelli pendenti; le posizioni restano protette dai loro stop |
+| Hosting | VPS in UE; dopo un riavvio il bot resta fermo finché non lo sblocchi con la passphrase |
+| Sorgenti al go-live | solo strategie interne. Webhook TradingView e provider esterni pronti ma spenti |
+
+## 3. Processi e moduli
+
+```mermaid
+flowchart LR
+  subgraph EXT["Sorgenti esterne - spente al go-live"]
+    TV["TradingView<br/>webhook"]
+    PR["Provider esterni<br/>webhook / API"]
+  end
+
+  subgraph VPS["VPS in UE - docker compose"]
+    API["api<br/>FastAPI"]
+    subgraph ENG["engine - unico scrittore di ordini"]
+      SE["Strategy Engine"]
+      VAL["Signal Validator"]
+      RM["Risk Manager"]
+      EX["Execution Engine"]
+      REC["Riconciliazione"]
+      PF["Portfolio e PnL"]
+    end
+    GD["guardian<br/>kill switch e watchdog"]
+    TG["telegram<br/>bot e notifiche"]
+    WK["worker<br/>backtest"]
+    DB[("PostgreSQL")]
+  end
+
+  BX["Binance spot"]
+  ME["Tu, da Telegram"]
+
+  TV --> API
+  PR --> API
+  API -->|"salva il segnale"| DB
+  SE -->|"salva il segnale"| DB
+  DB -->|"coda dei segnali"| VAL
+  VAL --> RM --> EX
+  EX -->|"ordini"| BX
+  REC <-->|"stato reale"| BX
+  EX --> PF
+  PF --> DB
+  GD <-->|"stato e limiti"| DB
+  GD -->|"solo cancellazione ingressi"| BX
+  TG <-->|"comandi e notifiche"| DB
+  ME <--> TG
+  GD -.->|"allarmi diretti"| ME
+  WK <--> DB
+```
+
+Tutti i processi usano lo stesso pacchetto Python (`ksb`) e la stessa immagine Docker, con
+entrypoint diversi.
+
+| Processo | Contiene | Perché è separato |
+|---|---|---|
+| `engine` | Strategy Engine, Signal Validator, Risk Manager, Execution Engine, monitor degli ordini, riconciliazione, PnL | È il cuore e l'unico che invia ordini |
+| `guardian` | kill switch, watchdog, controllo dei limiti di perdita | Deve funzionare anche se l'engine è bloccato o in errore |
+| `telegram` | bot (polling), conferme, invio delle notifiche | Il pannello di controllo non deve dipendere dall'engine |
+| `api` | webhook FastAPI per TradingView e provider | È l'unico processo raggiungibile da Internet: **spento di default** |
+| `worker` | backtest lanciati con /backtest | Calcolo pesante, isolato e a bassa priorità |
+| `postgres` | database | Unica fonte di verità |
+
+I processi comunicano solo attraverso PostgreSQL (tabelle più `LISTEN/NOTIFY`). Niente Redis o
+code di messaggi: con qualche segnale all'ora non servono, e un componente in meno è un guasto in
+meno.
+
+Dato che al go-live non usi TradingView né provider esterni, il processo `api` resta spento: senza
+un endpoint pubblico la superficie d'attacco è molto più piccola. Si accende con un flag di
+configurazione quando servirà.
+
+## 4. Flusso di un segnale
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as Sorgente
+  participant DB as PostgreSQL
+  participant V as Validator
+  participant R as Risk Manager
+  participant X as Execution
+  participant B as Binance
+  S->>DB: salva il segnale (dedup_key UNIQUE)
+  DB-->>V: nuovo segnale in coda
+  V->>DB: scartato con motivo, oppure valido
+  V->>R: segnale valido
+  R->>DB: decisione + posizione opening + ordine intent, in una transazione
+  R->>X: piano: quantità, prezzo limite, stop, target
+  X->>DB: ordine submitting
+  X->>B: LIMIT IOC con newClientOrderId
+  alt risposta ricevuta
+    B-->>X: filled oppure expired, anche in parte
+  else timeout, errore di rete o 5xx
+    X->>DB: ordine unknown
+    loop finché lo stato non è certo, al massimo 30 s
+      X->>B: cerca l'ordine per origClientOrderId
+    end
+    B-->>X: stato reale, oppure ordine inesistente
+  end
+  X->>DB: fill + posizione open
+  X->>B: OCO take profit + stop, oppure solo stop
+  B-->>X: conferma
+  X->>DB: ordini protettivi open + notifica
+```
+
+Se l'IOC scade senza esecuzioni, la posizione si chiude con motivo `not_filled` e non serve nessuna
+protezione. Se Binance rifiuta l'ordine protettivo, si esce subito a mercato (§5.4).
+
+## 5. I moduli
+
+### 5.1 Signal Ingestion
+
+- Le tre sorgenti producono lo stesso modello `Signal` v1 (`src/ksb/core/signal.py`), descritto in
+  [SIGNAL_SPEC.md](SIGNAL_SPEC.md). Ogni segnale viene salvato nella tabella `signals` prima di
+  qualsiasi elaborazione: è l'inizio dell'audit trail.
+- **Strategie interne**: il `signal_id` è deterministico (strategia, simbolo, timeframe, chiusura
+  della barra, azione). Rielaborare la stessa barra, dopo un riavvio o un retry, non crea doppioni.
+- **TradingView**: `POST /webhooks/tradingview`. TradingView non permette header personalizzati, quindi
+  il secret sta nel corpo JSON: viene confrontato a tempo costante e rimosso prima di salvare il
+  payload. In più si può attivare l'allowlist degli IP pubblicati da TradingView. La risposta è
+  immediata (TradingView chiude la connessione dopo pochi secondi): il segnale viene solo salvato, e
+  l'elaborazione è asincrona.
+- **Provider esterni**: `POST /webhooks/providers/{nome}`. Ogni provider è un adapter con un solo
+  metodo (`parse(payload) -> Signal`) registrato per nome, con autenticazione propria (secret o
+  firma HMAC).
+- **Protezioni dell'API**: corpo massimo 16 KB, rate limit per IP e per sorgente, validazione dello
+  schema, risposta 200 anche ai duplicati (così il mittente non ritenta) e nessun dettaglio interno
+  nei messaggi d'errore.
+
+### 5.2 Signal Validator
+
+Controlli in ordine; il primo che fallisce scarta il segnale, con il motivo salvato e notificato
+(notifiche raggruppate per evitare raffiche):
+
+1. **Schema**: già verificato all'ingresso dal modello Pydantic.
+2. **Abilitazioni**: sorgente attiva, strategia registrata e attiva, simbolo nel paniere e
+   negoziabile, timeframe abilitato (1h, 4h, 1d).
+3. **Freschezza**: età entro il massimo della sorgente (per i webhook 120 s, configurabile),
+   `expires_at` non superato, timestamp non nel futuro (tolleranza 5 s).
+4. **Duplicati**, su tre livelli:
+   - stesso `(source, signal_id)`: vincolo `UNIQUE` sul database, che regge anche a due richieste
+     simultanee;
+   - stesso contenuto (`fingerprint`) entro la durata di una barra: cattura i provider che
+     reinviano lo stesso segnale con un ID nuovo;
+   - posizione o ingresso già presenti per la stessa strategia e lo stesso simbolo: indice univoco
+     sul database (vedi §5.3).
+5. **Distanza dello stop**: tra 0,3% e 20% del prezzo, configurabile. Uno stop troppo vicino
+   produrrebbe una size enorme.
+6. **Deriva del prezzo**: se il prezzo attuale si è già spostato di più del 25% della distanza tra
+   prezzo e stop, il segnale è vecchio nei fatti, anche se il timestamp è recente.
+
+### 5.3 Risk Manager
+
+Ogni ordine passa da qui, senza eccezioni. Le chiusure riducono il rischio, quindi vengono approvate
+se la posizione esiste, anche con il kill switch attivo. Per un ingresso i controlli sono, in ordine:
+
+1. **Stato del sistema**: pausa, kill switch, blocco per drawdown o riconciliazione non completata
+   portano al rifiuto.
+2. **Solo long**: su spot `sell` viene rifiutato.
+3. **Niente piramidazione**: nessuna posizione o ingresso già aperti per (strategia, simbolo). Lo
+   garantisce anche l'indice univoco parziale sulla tabella `positions`, che regge anche alle race
+   condition.
+4. **Size calcolata sul rischio** (formula sotto).
+5. **Limiti**: numero di posizioni, notional per posizione, esposizione per asset, rischio aperto
+   totale, budget di perdita rimasto su 24 ore e su 7 giorni, liquidità disponibile.
+6. **Filtri dell'exchange**: quantità e notional minimi, step di quantità e tick di prezzo. Se dopo
+   l'arrotondamento la size scende sotto il minimo, il trade si scarta. **Non si arrotonda mai per
+   eccesso**: vorrebbe dire rischiare più del previsto.
+
+Calcolo della size:
+
+```text
+prezzo_limite    = prezzo limite dell'IOC (§5.4): il peggiore a cui l'ingresso può essere eseguito
+rischio_ammesso  = min( equity × rischio_per_trade,
+                        rischio_aperto_massimo − rischio_aperto,
+                        budget residuo di ogni limite di perdita: 24 ore, 7 giorni, drawdown )
+perdita_unitaria = (prezzo_limite − stop)                   distanza dallo stop
+                 + prezzo_limite × commissione              commissione d'ingresso
+                 + stop × (commissione + slippage_stop)     uscita sullo stop, peggiorata
+quantità         = min( rischio_ammesso / perdita_unitaria,
+                        notional_massimo / prezzo_limite,
+                        cassa_disponibile / (prezzo_limite × (1 + commissione)) )
+                   arrotondata per difetto allo step di quantità
+```
+
+- Il calcolo usa il prezzo limite e non il prezzo scritto nel segnale: anche se l'ingresso viene
+  eseguito al prezzo peggiore ammesso, il rischio non supera quello approvato.
+- **Rischio aperto**: per ogni posizione, quanto si perderebbe dal prezzo attuale allo stop,
+  commissioni e slippage stimato compresi.
+- **Budget residuo** di un limite di perdita: quanto manca al limite, meno il rischio aperto. Così,
+  anche se tutte le posizioni chiudessero sullo stop insieme, nessun limite verrebbe superato: il
+  kill switch può scattare solo per gap o slippage oltre gli stop.
+
+Su spot senza leva, con stop stretti scatta prima il limite di notional e il rischio effettivo
+risulta inferiore all'1%. Per esempio, con lo stop a circa il 2% dal prezzo e il notional massimo
+al 30% dell'equity si rischia circa lo 0,6%. È voluto, e va bene così.
+
+**Equity del bot** = capitale assegnato (dai movimenti in `capital_events`) + PnL realizzato + PnL
+non realizzato delle posizioni del bot. Il bot non usa e non vende mai crypto che non ha comprato
+lui: le altre crypto sul conto restano fuori dai calcoli. Consiglio comunque un conto o sub-account
+dedicato (vedi §12).
+
+**Limiti di perdita**: la perdita su 24 ore è l'equity attuale confrontata con quella di 24 ore
+prima (stesso criterio su 7 giorni). Depositi e prelievi non contano come profitti o perdite. Il
+blocco da 24 ore scade da solo 24 ore dopo l'attivazione, quello settimanale dopo 7 giorni, e con
+/resume (che chiede conferma) puoi riprendere prima. Il blocco per drawdown (−15% dal massimo
+dell'equity) si toglie solo a mano, con doppia conferma.
+
+Parametri predefiniti:
+
+| Parametro | Default | Limite rigido |
+|---|---|---|
+| Rischio per trade | 1% | 2% |
+| Rischio aperto totale | 3% | 6% |
+| Posizioni aperte | 5 | 10 |
+| Notional per posizione | 30% dell'equity | 50% |
+| Esposizione per asset | 40% dell'equity | 60% |
+| Perdita su 24 ore (kill switch) | 3% | 5% |
+| Perdita su 7 giorni (kill switch) | 6% | 10% |
+| Drawdown dal massimo (blocco) | 15% | 25% |
+| Distanza dello stop | 0,3%–20% | — |
+| Slippage massimo d'ingresso | 0,5% | 1% |
+| Riserva di cassa | 2% | — |
+
+Il **limite rigido** è il massimo impostabile da Telegram con /risk; per superarlo bisogna
+modificare il file di configurazione sul server. Così un tocco sbagliato dal telefono non può
+portare il rischio al 10%.
+
+Ogni decisione, approvata o no, viene salvata in `risk_decisions` con tutti gli input usati
+(equity, rischio aperto, prezzi, limiti, hash della configurazione), così ogni scelta si può
+ricostruire anche a distanza di mesi.
+
+### 5.4 Execution Engine
+
+Interfaccia astratta `BrokerAdapter`. Implementazioni: `BinanceAdapter` (CCXT, sia testnet sia
+mainnet) e `PaperAdapter` (esecuzioni simulate sui prezzi reali). Nei test si usa un exchange
+simulato che riproduce errori di rete, timeout, rifiuti ed esecuzioni parziali.
+
+#### Policy degli ordini (v1)
+
+- **Ingressi: LIMIT IOC** con prezzo limite = ask × (1 + slippage massimo); per i segnali `limit`,
+  il minore tra questo valore e il prezzo del segnale. Funziona come un ordine a mercato che però
+  non paga mai più del limite, e non resta appeso: si risolve subito (eseguito, eseguito in parte o
+  scaduto).
+- **Protezione**: subito dopo l'esecuzione si piazza un OCO (take profit + stop) se c'è un target,
+  altrimenti un solo stop. La quantità è quella effettivamente detenuta, arrotondata allo step. Si
+  usa uno stop a mercato quando il simbolo lo permette: uno stop-limit, in un crollo, può restare
+  ineseguito.
+- **Uscite** (`close`, /close, /closeall): prima si cancellano gli ordini protettivi, poi si vende a
+  mercato. Se la cancellazione fallisce perché lo stop è appena scattato, si verifica lo stato prima
+  di vendere: la posizione potrebbe essere già chiusa, e non si vende due volte. Se è la vendita a
+  essere rifiutata, o a restare senza esito dopo la procedura descritta sotto, lo stop viene
+  ripiazzato subito: la posizione non resta senza protezione.
+- **Trailing stop**: con il trailing nativo di Binance dove possibile, altrimenti spostando lo stop
+  a ogni barra. Si decide in Fase 2, dopo la prova sul testnet.
+- **Niente ingressi limit "appesi" (GTC)** nella v1. Su Binance spot non hanno una scadenza lato
+  exchange: se l'engine si fermasse (o il VPS si riavviasse e restasse in attesa della passphrase)
+  e l'ordine venisse eseguito, la posizione resterebbe senza stop per ore. Con gli IOC questo caso
+  non può capitare.
+
+#### client_order_id
+
+Formato `KSB-<modo>-<ruolo>-<ULID>`, per esempio `KSB-L-E-01JEZ5Q7R3VX8M2K4T6W9YBCDF` (34
+caratteri, compatibile con le regole di Binance). Codice: `src/ksb/core/ids.py`.
+
+| Codice | Significato |
+|---|---|
+| modo `P` / `T` / `L` | paper / testnet / live |
+| ruolo `E` | ingresso |
+| ruolo `X` | uscita |
+| ruolo `S` | stop loss |
+| ruolo `G` | take profit |
+| ruolo `O` | lista OCO (i due rami usano lo stesso ULID) |
+
+Il ruolo si legge dall'exchange stesso: il guardian distingue gli ingressi (da cancellare) dalle
+protezioni (da lasciare) anche senza database. Gli ordini senza prefisso `KSB-` sono tuoi e il bot
+non li tocca mai.
+
+#### Ordine inviato ma risposta persa
+
+È il caso in cui molti bot aprono posizioni doppie o fantasma. La procedura:
+
+1. L'ordine è già nel database, in stato `submitting` con il suo `client_order_id`, prima
+   dell'invio.
+2. Timeout, errore di rete o 5xx portano lo stato a `unknown`. **Non si reinvia mai alla cieca.**
+3. Si cerca l'ordine su Binance per `origClientOrderId`, con backoff, per un periodo di grazia
+   (circa 30 s). Se esiste, lo si adotta con lo stato reale. Se dopo il periodo di grazia non
+   esiste, lo stato diventa `not_found`, e solo allora il Risk Manager può decidere un nuovo
+   tentativo, con un ID nuovo.
+4. Nel frattempo non parte nessun altro ordine per quel simbolo.
+5. La riconciliazione periodica copre il caso residuo di un ordine che compare in ritardo.
+
+Un dettaglio di Binance rende indispensabile il punto 3: `newClientOrderId` è unico solo tra gli
+ordini **aperti**. Un ordine già eseguito non impedisce un nuovo invio con lo stesso ID, quindi
+l'ID da solo non rende sicuro un retry.
+
+#### Errori e retry
+
+| Errore | Trattamento |
+|---|---|
+| Lettura (GET) fallita | retry con backoff esponenziale e jitter, al massimo 5 |
+| Invio di un ordine: timeout, rete, 5xx | esito sconosciuto: procedura qui sopra, mai retry cieco |
+| 4xx di business (saldo, filtri, parametri) | esito certo: nessun retry, rifiuto salvato e notificato |
+| 429, rate limit | attesa secondo `Retry-After` e riduzione del ritmo |
+| 418, IP bannato | stop dell'operatività e allarme critico |
+| -1021, timestamp fuori finestra | risincronizzazione dell'orologio; si ripete solo la lettura |
+| Errori consecutivi oltre una soglia | circuit breaker: niente ingressi per 15 minuti e allarme |
+
+Rate limit: CCXT con `enableRateLimit` più la lettura degli header di peso di Binance. Con timeframe
+da 1h in su il volume di richieste è molto basso.
+
+#### Esecuzioni parziali, stop rifiutati, commissioni
+
+- **Parziali**: con gli IOC la parte non eseguita scade subito e si protegge la quantità eseguita.
+  Se è sotto il minimo per piazzare uno stop, la si chiude subito a mercato (se possibile) e si
+  notifica.
+- **Stop che scatterebbe subito**: se dopo l'ingresso il prezzo è già sotto lo stop, Binance
+  rifiuta l'ordine protettivo. La premessa del trade non vale più: uscita immediata a mercato e
+  allarme.
+- **Commissioni**: contabilizzate fill per fill, nella valuta in cui sono addebitate (asset base,
+  quote o BNB). La quantità della posizione è al netto delle commissioni pagate nell'asset base. La
+  polvere residua sotto lo step di quantità viene registrata e ignorata.
+- **Aggiornamenti dall'exchange**: nella v1 polling REST (ogni 10–20 s per gli ordini aperti)
+  invece dei websocket. Con gli stop residenti sull'exchange e timeframe da 1h in su, accorgersi di
+  uno stop eseguito 20 secondi dopo non cambia nulla, e il polling è molto più semplice da rendere
+  affidabile.
+
+#### Riconciliazione e invarianti
+
+Si esegue all'avvio, ogni 60 secondi e dopo ogni ordine `unknown`. Verifica cinque invarianti:
+
+| | Invariante | Se è violato |
+|---|---|---|
+| I1 | Ogni posizione aperta ha uno stop attivo sull'exchange che copre tutta la quantità | lo stop viene ripiazzato subito, con allarme |
+| I2 | Al massimo una posizione o un ingresso attivi per (strategia, simbolo) | impossibile per costruzione (indice univoco); se succede, allarme |
+| I3 | Per ogni asset, saldo sull'exchange ≥ somma delle posizioni del bot | allarme, simbolo congelato |
+| I4 | Ogni ordine `KSB-` aperto sull'exchange esiste nel database | importato; se è un ingresso sconosciuto, cancellato |
+| I5 | Nessun ordine senza una decisione del Risk Manager registrata | allarme |
+
+Ordini e fill che mancano nel database vengono importati. Tutto ciò che non si può sistemare in modo
+sicuro porta la posizione in `needs_attention`, blocca quel simbolo e chiede il tuo intervento.
+
+All'avvio l'engine resta in stato `reconciling` e non apre posizioni finché la riconciliazione non
+è pulita.
+
+#### Macchina a stati degli ordini
+
+```mermaid
+stateDiagram-v2
+  [*] --> intent
+  intent --> submitting
+  intent --> canceled: mai inviato, segnale scaduto o riavvio
+  submitting --> filled: eseguito
+  submitting --> expired: IOC scaduto, anche dopo un'esecuzione parziale
+  submitting --> open: accettato
+  submitting --> rejected: rifiuto esplicito 4xx
+  submitting --> unknown: timeout, rete, 5xx
+  unknown --> filled: trovato
+  unknown --> expired: trovato
+  unknown --> open: trovato
+  unknown --> partially_filled: trovato
+  unknown --> canceled: trovato
+  unknown --> not_found: assente dopo il periodo di grazia
+  open --> partially_filled
+  open --> filled
+  open --> canceled
+  open --> expired
+  partially_filled --> filled
+  partially_filled --> canceled
+  partially_filled --> expired
+  filled --> [*]
+  expired --> [*]
+  canceled --> [*]
+  rejected --> [*]
+  not_found --> [*]
+```
+
+Gli stati `expired` e `canceled` possono avere una quantità eseguita maggiore di zero. Un ordine
+ancora in `intent` dopo un riavvio non è mai partito, perché lo stato passa a `submitting` prima
+dell'invio: lo si annulla senza interrogare l'exchange. Un ordine rimasto in `submitting` invece
+potrebbe essere partito, e segue la procedura degli ordini `unknown`.
+
+### 5.5 Strategy Engine
+
+- Ogni strategia è una classe con i parametri in YAML e un metodo puro che riceve le barre chiuse e
+  la posizione attuale e restituisce segnali. La stessa classe gira in backtest e in live.
+- Alla chiusura di ogni barra (1h, 4h, 1d, in UTC, con qualche secondo di margine perché la candela
+  sia definitiva) l'engine scarica via REST le ultime N candele chiuse e chiama le strategie attive.
+  La candela in corso non viene mai usata.
+- I segnali interni hanno sorgente `internal` e passano per gli stessi controlli di tutti gli altri.
+
+### 5.6 Portfolio e PnL
+
+- Posizioni per (strategia, simbolo), fill, PnL realizzato al netto delle commissioni e PnL non
+  realizzato a prezzo di mercato.
+- Uno snapshot dell'equity ogni 5 minuti: serve per i limiti di perdita, il drawdown, /pnl e il
+  report giornaliero.
+- Depositi, prelievi e cambi di capitale assegnato sono registrati a parte (`capital_events`), così
+  non vengono scambiati per profitti o perdite.
+
+### 5.7 Guardian e kill switch
+
+- Processo separato e minimale: dipende solo dal database, dalle API di Binance (prezzi pubblici,
+  saldi e cancellazioni) e da Telegram per gli allarmi.
+- Ogni 30 secondi controlla gli heartbeat di engine e telegram e calcola l'equity per conto suo,
+  separatamente dall'engine: posizioni dal database, prezzi e saldi letti direttamente
+  dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo).
+- **Se un limite viene superato** scrive nel database lo stato di blocco (`halted`, o `locked` per il
+  drawdown), cancella direttamente sull'exchange ogni ordine d'ingresso `KSB-…-E-…` ancora aperto e
+  manda un allarme critico. Le posizioni restano aperte con i loro stop (scelta A).
+- **Se l'engine non dà segni di vita da 2 minuti**: allarme. **Se il database non risponde da 2
+  minuti**: allarme diretto su Telegram e cancellazione degli ingressi (fail-closed).
+- Il guardian non apre e non chiude mai posizioni: può solo cancellare ordini d'ingresso. Meno
+  poteri ha, meno danni può fare un suo bug.
+- /pause da Telegram scrive lo stato nel database: l'engine smette di aprire posizioni, e il
+  guardian fa rispettare il blocco anche se l'engine è inchiodato.
+
+### 5.8 Bot Telegram (dettagli in Fase 3)
+
+- Funziona in polling, quindi non serve aprire porte in ingresso. Accetta solo chat private e solo
+  gli user ID in whitelist; gli altri vengono ignorati e registrati, con un limite per non riempire
+  i log.
+- I comandi diventano righe della tabella `commands`, che l'engine esegue scrivendo l'esito. **Un
+  comando non eseguito entro 60 secondi scade**: un /closeall rimasto in coda per un'ora non deve
+  partire quando l'engine si riprende.
+- Le conferme usano pulsanti inline monouso, che scadono dopo 60 secondi e valgono solo per chi ha
+  dato il comando.
+- /mode live richiede la doppia conferma, preceduta dai controlli pre-live (§7).
+- **Il cambio di modalità è permesso solo senza posizioni né ordini aperti** nella modalità
+  corrente: niente posizioni paper orfane, né posizioni live lasciate senza gestione.
+- /cancel non cancella gli ordini protettivi: per togliere uno stop si chiude la posizione con
+  /close.
+- Le notifiche passano dalla tabella `notifications` (outbox), che il processo telegram svuota con
+  retry. Il guardian manda gli allarmi critici anche direttamente, nel caso il processo telegram sia
+  fermo.
+
+### 5.9 Log e audit trail
+
+- Log JSON strutturati (structlog) con ID di correlazione: `signal_id` → decisione →
+  `client_order_id` → fill.
+- La fonte di verità è il database: `signals`, `risk_decisions` (con gli input), `orders`, `fills`,
+  `commands` ed `events`, un registro append-only di ogni cambio di stato (chi, cosa, quando).
+- Un filtro di redazione toglie chiavi e token dai log; i segreti sono `SecretStr` e non vengono mai
+  stampati.
+
+## 6. Modalità: paper, testnet, live
+
+| | paper | testnet | live |
+|---|---|---|---|
+| Ordini | simulati in locale | API Binance testnet | API Binance reale |
+| Prezzi | reali, dall'API pubblica di Binance | quelli del testnet | reali |
+| A cosa serve | valutare strategie e sistema | collaudare l'esecuzione | denaro reale |
+| Chiavi API | nessuna | chiavi testnet | reali, senza prelievo e con IP whitelist |
+
+Paper è la modalità predefinita. Sul testnet prezzi e liquidità spesso non sono realistici, quindi
+lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando diventa
+`/mode paper|testnet|live`.
+
+## 7. Sicurezza
+
+- **Segreti** (chiavi Binance, token Telegram, secret dei webhook, password del database) in un file
+  cifrato con AES-256-GCM, con la chiave derivata dalla passphrase tramite scrypt. Dopo un riavvio
+  del VPS lanci `ksb unlock` via SSH: i segreti decifrati restano solo in RAM (tmpfs) fino al
+  riavvio successivo. In sviluppo si usano variabili d'ambiente.
+- **Controlli pre-live** (proposta): prima di permettere `/mode live`, il bot verifica tramite l'API
+  di Binance che la chiave **non** abbia il permesso di prelievo e **abbia** la restrizione per IP.
+  Se uno dei due controlli fallisce, rifiuta il passaggio.
+- **Telegram**: whitelist di user ID, solo chat private, conferme monouso.
+- **Webhook**, se attivati: HTTPS tramite reverse proxy, secret confrontato a tempo costante,
+  validazione dello schema, limiti di dimensione e di frequenza, allowlist degli IP di TradingView.
+- **PostgreSQL** raggiungibile solo dalla rete interna di Docker.
+- **Repository**: nessun segreto nel codice; `.env` e file dei segreti sono esclusi da git.
+
+## 8. Modalità di guasto
+
+| Scenario | Come ce ne accorgiamo | Reazione |
+|---|---|---|
+| Ordine inviato, risposta persa | timeout, 5xx, errore di rete | stato `unknown`, ricerca per client ID, nessun reinvio cieco |
+| Engine in crash a metà flusso | heartbeat, riavvio di Docker | riconciliazione prima di operare; posizioni protette dagli stop |
+| VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; allarme dal monitor esterno (proposta 6, §11) |
+| Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
+| Database irraggiungibile | errori di connessione | nessun ordine, perché non si può salvare prima di inviare; il guardian dà l'allarme e cancella gli ingressi |
+| Telegram irraggiungibile | errori di invio | notifiche in coda; trading e kill switch non dipendono da Telegram |
+| Ingresso eseguito, stop rifiutato | errore sull'ordine protettivo | uscita immediata a mercato e allarme |
+| Segnale duplicato | `UNIQUE`, fingerprint, posizione già aperta | rifiuto, nessun ordine |
+| Segnale vecchio o prezzo già scappato | età, deriva del prezzo | rifiuto |
+| Operazioni manuali sul conto | riconciliazione (I3, I4) | allarme, simbolo congelato |
+| Orologio del VPS sbagliato | errore -1021 | risincronizzazione; NTP attivo sul VPS |
+| Rate limit o IP bannato | 429 / 418 | backoff, oppure stop e allarme |
+
+## 9. Struttura delle cartelle
+
+```text
+signalsbot/
+├── pyproject.toml
+├── README.md
+├── config/                  YAML: impostazioni, rischio, strategie             (F2, F4)
+├── docs/                    architettura, specifiche, runbook
+├── schemas/                 JSON Schema del segnale ed esempi
+├── scripts/                 utilità: export dello schema, smoke test testnet
+├── src/ksb/
+│   ├── core/                Signal, enum, ID ordini, tempo, decimali            (F1)
+│   ├── db/                  modelli SQLAlchemy, tipi, sessioni, repository      (F1, F2)
+│   ├── config/              caricamento di YAML ed env, validazione             (F2)
+│   ├── ingestion/           webhook TradingView, adapter dei provider           (F2)
+│   ├── validation/          Signal Validator                                    (F2)
+│   ├── risk/                Risk Manager, size, limiti                          (F2)
+│   ├── execution/           engine degli ordini, riconciliazione                (F2)
+│   │   └── adapters/        BrokerAdapter, Binance (CCXT), Paper                (F2)
+│   ├── sim/                 exchange simulato per test e paper                  (F2)
+│   ├── portfolio/           posizioni, PnL, equity                              (F2)
+│   ├── guardian/            kill switch e watchdog                              (F2)
+│   ├── api/                 app FastAPI dei webhook                             (F2)
+│   ├── observability/       log strutturati, audit                              (F2)
+│   ├── security/            segreti cifrati, redazione dei log                  (F2, F5)
+│   ├── telegram_bot/        bot di controllo                                    (F3)
+│   ├── strategies/          strategie                                           (F4)
+│   └── backtest/            backtest walk-forward e report                      (F4)
+├── tests/
+│   ├── unit/
+│   └── db/
+└── docker/                  Dockerfile, compose, reverse proxy                  (F5)
+```
+
+## 10. Fuori dalla v1, di proposito
+
+- Short, margin, futures e leva.
+- Ingressi limit GTC (vedi §5.4).
+- Websocket: si usa il polling REST.
+- Più exchange contemporaneamente: l'interfaccia c'è, gli altri adapter si aggiungono quando
+  servono. Un adapter mai collaudato contro l'API reale è un rischio, non una funzionalità.
+- Redis o code di messaggi.
+- Migrazioni Alembic: arrivano con il primo deploy (Fase 5). Fino ad allora lo schema può cambiare
+  liberamente.
+
+## 11. Proposte da confermare
+
+Non erano nella specifica iniziale e le propongo prima di implementarle:
+
+1. Tre modalità (paper, testnet, live) invece di due.
+2. Ingressi solo LIMIT IOC nella v1.
+3. Controllo automatico dei permessi della chiave API prima del live.
+4. Cambio di modalità consentito solo a posizioni chiuse.
+5. Processo `api` (webhook) spento di default.
+6. Un monitor esterno di tipo "dead man's switch": un servizio di heartbeat che ti avvisa se il bot
+   smette di dare segni di vita, anche quando il VPS è spento o bloccato in attesa della
+   passphrase. Da scegliere in Fase 5.
+7. Limiti rigidi sulle modifiche fatte da Telegram (§5.3).
+8. Scadenza automatica del blocco da 24 ore e di quello settimanale (§5.3).
+
+## 12. Punti aperti
+
+- **Valuta di quotazione**: controlla nell'app Binance se per BTC ed ETH vedi le coppie USDC o EUR.
+  Serve in Fase 2.
+- **Conto dedicato**: se puoi, usa un conto o sub-account riservato al bot. Altrimenti non fare
+  operazioni manuali sulle crypto del paniere: il bot se ne accorgerebbe (I3) e congelerebbe il
+  simbolo.
+- **Commissioni in BNB**: se attivi lo sconto BNB, tieni un piccolo saldo di BNB. Il bot lo
+  contabilizza in ogni caso.

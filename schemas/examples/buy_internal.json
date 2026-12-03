@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "signal_id": "trend_ema_adx:BTC/USDC:4h:20261203T080000Z:buy",
+  "source": "internal",
+  "strategy": "trend_ema_adx",
+  "symbol": "BTC/USDC",
+  "action": "buy",
+  "order_type": "market",
+  "price": "90000.10",
+  "stop_loss": "88200.00",
+  "take_profit": "93600.00",
+  "timeframe": "4h",
+  "timestamp": "2026-12-03T08:00:00Z",
+  "expires_at": "2026-12-03T08:10:00Z",
+  "metadata": {"adx": 27.4, "ema_fast": 89880.5, "ema_slow": 88950.2}
+}
