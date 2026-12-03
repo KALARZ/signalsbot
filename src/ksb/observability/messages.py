@@ -136,6 +136,48 @@ def needs_attention(mode: Mode, symbol: str, detail: str) -> str:
     return f"{tag(mode)} · 🛑 {symbol}: serve il tuo intervento. {detail}"
 
 
+def unknown_entry(
+    mode: Mode, symbol: str, client_order_id: str, *, cancelled: bool, filled: Decimal
+) -> str:
+    done = (
+        "l'ho cancellato"
+        if cancelled
+        else "non riesco a cancellarlo, ci riprovo; intanto il simbolo è bloccato"
+    )
+    text = (
+        f"{tag(mode)} · 🛑 {symbol}: sull'exchange c'era un ingresso del bot assente dal "
+        f"database ({client_order_id}): {done}. Il database potrebbe aver perso dati: controlla."
+    )
+    if filled > 0:
+        text += f" Era già eseguito per {num(filled)}: quelle monete non sono in nessuna posizione."
+    return text
+
+
+def unknown_order(mode: Mode, symbol: str, client_order_id: str) -> str:
+    return (
+        f"{tag(mode)} · 🛑 {symbol}: sull'exchange c'è un ordine del bot assente dal database "
+        f"({client_order_id}). Lo lascio dov'è, perché potrebbe proteggere delle monete, e blocco "
+        f"i nuovi ingressi su {symbol}. Controllalo e, se non serve, cancellalo dall'app."
+    )
+
+
+def stray_order(mode: Mode, symbol: str, client_order_id: str, filled: Decimal) -> str:
+    text = (
+        f"{tag(mode)} · ⚠️ {symbol}: l'ordine {client_order_id}, chiuso per il bot, era ancora "
+        "aperto sull'exchange: l'ho cancellato."
+    )
+    if filled > 0:
+        text += f" Era già eseguito per {num(filled)}: controlla il saldo."
+    return text
+
+
+def missing_risk_decision(mode: Mode, symbol: str, position_id: int) -> str:
+    return (
+        f"{tag(mode)} · 🛑 {symbol}: la posizione {position_id} non ha una decisione del Risk "
+        "Manager registrata. Nuovi ingressi bloccati su questo simbolo: controlla."
+    )
+
+
 def kill_switch(mode: Mode, what: str, loss_pct: Decimal, until: datetime | None) -> str:
     end = f" fino al {local_time(until)}" if until is not None else ": sblocco solo manuale"
     return (
