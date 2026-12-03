@@ -267,16 +267,18 @@ def write_snapshot(
     *,
     source: str,
 ) -> EquitySnapshot:
+    # Products of prices, quantities and fee factors can carry more decimals than the
+    # column holds (18): store them rounded like every other computed value.
     snapshot = EquitySnapshot(
         mode=mode,
         ts=now,
         source=source,
-        equity=valuation.equity,
-        cash=valuation.cash,
-        positions_value=valuation.positions_value,
-        unrealized_pnl=valuation.unrealized_pnl,
-        realized_pnl_total=valuation.realized_pnl,
-        high_water_mark=check.high_water_mark,
+        equity=derived(valuation.equity),
+        cash=derived(valuation.cash),
+        positions_value=derived(valuation.positions_value),
+        unrealized_pnl=derived(valuation.unrealized_pnl),
+        realized_pnl_total=derived(valuation.realized_pnl),
+        high_water_mark=derived(check.high_water_mark),
         drawdown_pct=check.drawdown_pct,
     )
     session.add(snapshot)

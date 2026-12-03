@@ -36,7 +36,7 @@ def record_event(
         mode=mode,
         entity_type=entity_type,
         entity_id=None if entity_id is None else str(entity_id),
-        data=_jsonable(data or {}),
+        data=jsonable(data or {}),
     )
     if ts is not None:
         event.ts = ts
@@ -78,12 +78,12 @@ def notify(
     return True
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
     """Convert decimals, datetimes and enums to strings so the payload fits a JSON column."""
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, list | tuple | set):
-        return [_jsonable(v) for v in value]
+        return [jsonable(v) for v in value]
     if value is None or isinstance(value, bool | int | str):
         return value
     if isinstance(value, datetime):

@@ -12,6 +12,7 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
 
 from ksb.db.models import Base
+from tests.support.world import World
 
 PG_URL = os.environ.get("KSB_TEST_PG_URL")
 
@@ -49,3 +50,9 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
 def session(engine: Engine) -> Iterator[Session]:
     with Session(engine, expire_on_commit=False) as db_session:
         yield db_session
+
+
+@pytest.fixture
+def world(engine: Engine) -> World:
+    """A full engine on the simulated exchange, on each database."""
+    return World.build(engine)

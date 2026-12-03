@@ -1,4 +1,4 @@
-"""A complete engine wired to the simulated exchange, for execution tests."""
+"""A complete engine wired to the simulated exchange: validator, Risk Manager, execution."""
 
 from __future__ import annotations
 
@@ -28,7 +28,10 @@ from ksb.db.session import Database
 from ksb.execution.engine import ExecutionEngine
 from ksb.execution.health import ExchangeHealth, MonitoredAdapter, RulesBook
 from ksb.execution.orders import OrderDesk
+from ksb.risk.manager import MarketView, RiskManager
+from ksb.runtime.pipeline import SignalPipeline
 from ksb.sim.exchange import SimExchange
+from ksb.validation.validator import SignalValidator
 from tests.support import factories
 from tests.support.clock import FakeClock
 
@@ -47,6 +50,9 @@ class World:
     rules: RulesBook
     desk: OrderDesk
     engine: ExecutionEngine
+    validator: SignalValidator
+    risk: RiskManager
+    pipeline: SignalPipeline
 
     @classmethod
     def build(cls, sql_engine: Engine, **settings_overrides: Any) -> World:
@@ -70,6 +76,17 @@ class World:
             db=db, adapter=adapter, rules=rules, mode=MODE, config=settings.execution, clock=clock
         )
         engine = ExecutionEngine(db=db, desk=desk, settings=settings, clock=clock)
+        validator = SignalValidator(settings=settings, rules=rules, mode=MODE, clock=clock)
+        risk = RiskManager(settings=settings, rules=rules, desk=desk, clock=clock)
+        pipeline = SignalPipeline(
+            db=db,
+            settings=settings,
+            validator=validator,
+            risk=risk,
+            engine=engine,
+            adapter=adapter,
+            clock=clock,
+        )
         with db.transaction() as s:
             s.add(
                 CapitalEvent(
@@ -81,9 +98,41 @@ class World:
                     actor="test",
                 )
             )
-        return cls(clock, db, settings, exchange, health, adapter, rules, desk, engine)
+        return cls(
+            clock,
+            db,
+            settings,
+            exchange,
+            health,
+            adapter,
+            rules,
+            desk,
+            engine,
+            validator,
+            risk,
+            pipeline,
+        )
 
     # ------------------------------------------------------------------ setup helpers
+
+    def store_signal(self, *, age: float = 0, **kwargs: Any) -> int:
+        """What ingestion leaves behind: a ``received`` signal row. ``age`` in seconds."""
+        ts = self.clock.now() - timedelta(seconds=age)
+        record = SignalRecord.from_signal(factories.signal(ts=ts, **kwargs), MODE)
+        record.received_at = self.clock.now()
+        with self.db.transaction() as s:
+            s.add(record)
+            s.flush()
+            return record.id
+
+    def signal_record(self, record_id: int) -> SignalRecord:
+        with self.db.transaction() as s:
+            return s.get_one(SignalRecord, record_id)
+
+    def market(self) -> MarketView:
+        """Current quotes of every symbol and the free quote balance, as the pipeline reads them."""
+        quotes = {symbol: self.exchange.fetch_quote(symbol) for symbol in self.exchange.quotes}
+        return MarketView(quotes=quotes, free_quote=self.exchange.free["USDC"])
 
     def prepare_entry(
         self,

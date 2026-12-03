@@ -92,6 +92,37 @@ def entry_opened(
     )
 
 
+def signal_rejected(mode: Mode, symbol: str, strategy: str, reason: str) -> str:
+    return f"{tag(mode)} · Segnale {symbol} ({strategy}) scartato: {reason}."
+
+
+def signal_failed(mode: Mode, symbol: str, strategy: str, *, close: bool) -> str:
+    what = "di chiusura " if close else ""
+    after = (
+        "La posizione resta aperta con il suo stop: chiudila a mano se serve."
+        if close
+        else "Nessun ordine inviato."
+    )
+    return (
+        f"{tag(mode)} · ⚠️ Segnale {what}{symbol} ({strategy}) non elaborato per un errore "
+        f"interno. {after} Dettagli nei log."
+    )
+
+
+def execution_failed(mode: Mode, symbol: str, strategy: str) -> str:
+    return (
+        f"{tag(mode)} · 🛑 {symbol} ({strategy}): errore interno durante l'esecuzione del "
+        f"segnale, l'ordine potrebbe essere partito. Avvio subito la riconciliazione."
+    )
+
+
+def slot_conflict(mode: Mode, symbol: str, strategy: str) -> str:
+    return (
+        f"{tag(mode)} · 🛑 {symbol} ({strategy}): il database ha bloccato un secondo ingresso "
+        f"sullo stesso slot. Non dovrebbe mai succedere: controlla che giri un solo engine."
+    )
+
+
 def entry_not_filled(mode: Mode, symbol: str, strategy: str) -> str:
     return f"{tag(mode)} · Ingresso {symbol} ({strategy}) non eseguito: prezzo oltre il limite."
 
