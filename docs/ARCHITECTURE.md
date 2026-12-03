@@ -30,8 +30,10 @@ Ne derivano sette regole che valgono per tutto il sistema:
 |---|---|
 | Mercato | Crypto, **solo spot, solo long** |
 | Exchange | Binance; residente UE |
-| Valuta di quotazione | USDC o EUR: in UE le coppie in USDT di solito non sono disponibili (da verificare sul tuo conto, vedi §12) |
+| Valuta di quotazione | USDC (coppie `BASE/USDC`). Risultati in dollari: il cambio EUR/USD resta fuori dal PnL del bot |
 | Capitale | conto piccolo; l'importo sta solo nella configurazione del server, non nel repository |
+| Conto Binance | non dedicato al bot (regole in §12) |
+| Commissioni | pagate nell'asset ricevuto, senza sconto BNB |
 | Timeframe | 1h, 4h, 1d |
 | Simboli | paniere fisso di 5–8 coin liquide, scelto in Fase 4 |
 | Rischio per trade | 1% (0,5% nel primo periodo live, se vuoi) |
@@ -236,8 +238,8 @@ al 30% dell'equity si rischia circa lo 0,6%. È voluto, e va bene così.
 
 **Equity del bot** = capitale assegnato (dai movimenti in `capital_events`) + PnL realizzato + PnL
 non realizzato delle posizioni del bot. Il bot non usa e non vende mai crypto che non ha comprato
-lui: le altre crypto sul conto restano fuori dai calcoli. Consiglio comunque un conto o sub-account
-dedicato (vedi §12).
+lui: le altre crypto sul conto restano fuori dai calcoli. Il conto non è dedicato al bot: vedi le
+regole in §12.
 
 **Limiti di perdita**: la perdita su 24 ore è l'equity attuale confrontata con quella di 24 ore
 prima (stesso criterio su 7 giorni). Depositi e prelievi non contano come profitti o perdite. Il
@@ -516,7 +518,7 @@ lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando divent
 |---|---|---|
 | Ordine inviato, risposta persa | timeout, 5xx, errore di rete | stato `unknown`, ricerca per client ID, nessun reinvio cieco |
 | Engine in crash a metà flusso | heartbeat, riavvio di Docker | riconciliazione prima di operare; posizioni protette dagli stop |
-| VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; allarme dal monitor esterno (proposta 6, §11) |
+| VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; nessun allarme automatico, perché il monitor esterno non è previsto (§11) |
 | Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
 | Database irraggiungibile | errori di connessione | nessun ordine, perché non si può salvare prima di inviare; il guardian dà l'allarme e cancella gli ingressi |
 | Telegram irraggiungibile | errori di invio | notifiche in coda; trading e kill switch non dipendono da Telegram |
@@ -572,27 +574,27 @@ signalsbot/
 - Migrazioni Alembic: arrivano con il primo deploy (Fase 5). Fino ad allora lo schema può cambiare
   liberamente.
 
-## 11. Proposte da confermare
+## 11. Proposte
 
-Non erano nella specifica iniziale e le propongo prima di implementarle:
+Non erano nella specifica iniziale. Approvate il 3 dicembre 2026, tranne la 6:
 
 1. Tre modalità (paper, testnet, live) invece di due.
 2. Ingressi solo LIMIT IOC nella v1.
 3. Controllo automatico dei permessi della chiave API prima del live.
 4. Cambio di modalità consentito solo a posizioni chiuse.
 5. Processo `api` (webhook) spento di default.
-6. Un monitor esterno di tipo "dead man's switch": un servizio di heartbeat che ti avvisa se il bot
-   smette di dare segni di vita, anche quando il VPS è spento o bloccato in attesa della
-   passphrase. Da scegliere in Fase 5.
+6. **Respinta.** Un monitor esterno di tipo "dead man's switch", che avvisa se il bot smette di
+   dare segni di vita anche quando il VPS è spento o bloccato in attesa della passphrase. Senza,
+   un VPS fermo si nota solo dal silenzio del bot; le posizioni restano protette dagli stop
+   sull'exchange.
 7. Limiti rigidi sulle modifiche fatte da Telegram (§5.3).
 8. Scadenza automatica del blocco da 24 ore e di quello settimanale (§5.3).
 
-## 12. Punti aperti
+## 12. Regole operative per il conto
 
-- **Valuta di quotazione**: controlla nell'app Binance se per BTC ed ETH vedi le coppie USDC o EUR.
-  Serve in Fase 2.
-- **Conto dedicato**: se puoi, usa un conto o sub-account riservato al bot. Altrimenti non fare
-  operazioni manuali sulle crypto del paniere: il bot se ne accorgerebbe (I3) e congelerebbe il
-  simbolo.
-- **Commissioni in BNB**: se attivi lo sconto BNB, tieni un piccolo saldo di BNB. Il bot lo
-  contabilizza in ogni caso.
+- **Conto non dedicato al bot.** Puoi tenere altre crypto e altri USDC: il bot usa solo il capitale
+  che gli assegni. Però non fare operazioni manuali sulle coin del paniere: il bot se ne
+  accorgerebbe (I3) e congelerebbe il simbolo. Se spendi a mano gli USDC del bot, i suoi ordini
+  verranno rifiutati per saldo insufficiente.
+- **Commissioni senza BNB.** Lascia spenta su Binance l'opzione che paga le commissioni in BNB. Se
+  fosse accesa, il bot le contabilizzerebbe comunque in modo corretto.
