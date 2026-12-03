@@ -216,12 +216,14 @@ class Position(Base):
         str_enum(PositionStatus, "status"), default=PositionStatus.OPENING
     )
     quantity: Mapped[Decimal] = mapped_column(default=ZERO)
-    avg_entry_price: Mapped[Decimal | None]
+    avg_entry_price: Mapped[Decimal | None]  # cost basis / quantity: fees included
     initial_stop_loss: Mapped[Decimal | None]  # for R multiples
     stop_loss: Mapped[Decimal | None]  # current protective stop
     take_profit: Mapped[Decimal | None]
     trailing_stop_pct: Mapped[Decimal | None]
+    trail_high: Mapped[Decimal | None]  # highest bid since entry, for the trailing stop
     risk_amount: Mapped[Decimal | None]  # quote amount at risk when opened
+    cost_basis_quote: Mapped[Decimal] = mapped_column(default=ZERO)  # quote paid for the held qty
     entry_fees_quote: Mapped[Decimal] = mapped_column(default=ZERO)
     exit_fees_quote: Mapped[Decimal] = mapped_column(default=ZERO)
     realized_pnl: Mapped[Decimal] = mapped_column(default=ZERO)  # net of fees, quote currency

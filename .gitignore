@@ -20,6 +20,8 @@ secrets/
 *.enc
 *.pem
 *.key
+# The real configuration holds personal values (capital, user ids): only the example is committed
+config/settings.yaml
 
 # Market data, databases and generated reports
 data/

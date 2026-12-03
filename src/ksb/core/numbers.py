@@ -7,7 +7,7 @@ work on the digit tuple or on the plain-text form instead, so they never round.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal
 
 
 def canonical_str(value: Decimal) -> str:
@@ -35,3 +35,37 @@ def integer_digits(value: Decimal) -> int:
     """Number of digits before the decimal point (0 for values below 1)."""
     integer_part = canonical_str(abs(value)).split(".", 1)[0]
     return 0 if integer_part == "0" else len(integer_part)
+
+
+DERIVED_PLACES = 12
+_DERIVED_QUANTUM = Decimal(1).scaleb(-DERIVED_PLACES)
+
+
+def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
+    """Largest multiple of ``step`` not above ``value`` (``value`` >= 0). A zero step means no grid.
+
+    Used for quantities and prices sent to the exchange: rounding down never asks
+    for more than intended (more size means more risk).
+    """
+    if value < 0:
+        raise ValueError("floor_to_step expects a non-negative value")
+    if step < 0:
+        raise ValueError("step must not be negative")
+    if step == 0:
+        return canonical(value)
+    units, _ = divmod(value, step)
+    return canonical(units * step)
+
+
+def is_multiple_of(value: Decimal, step: Decimal) -> bool:
+    """True when ``value`` lies on the ``step`` grid (always true for a zero step)."""
+    return step == 0 or value % step == 0
+
+
+def derived(value: Decimal) -> Decimal:
+    """Round a value obtained by division (averages, pro-rata costs) to 12 decimals, half-even.
+
+    Sums and products of exchange values stay exact; only quotients are rounded,
+    so they fit NUMERIC(38, 18) and compare reproducibly.
+    """
+    return canonical(value.quantize(_DERIVED_QUANTUM, rounding=ROUND_HALF_EVEN))

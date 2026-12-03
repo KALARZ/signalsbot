@@ -1,0 +1,162 @@
+"""Telegram message texts (Italian, short, readable on a phone).
+
+All texts live here so that Phase 3 can restyle them in one place.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from ksb.core.enums import CloseReason, Mode
+from ksb.core.numbers import canonical_str
+
+ROME = ZoneInfo("Europe/Rome")
+
+CLOSE_REASON_TEXT = {
+    CloseReason.STOP_LOSS: "stop loss",
+    CloseReason.TAKE_PROFIT: "take profit",
+    CloseReason.TRAILING_STOP: "trailing stop",
+    CloseReason.SIGNAL: "segnale di uscita",
+    CloseReason.MANUAL: "chiusura manuale",
+    CloseReason.KILL_SWITCH: "kill switch",
+    CloseReason.NOT_FILLED: "ingresso non eseguito",
+    CloseReason.PROTECTION_FAILED: "stop non piazzabile",
+    CloseReason.RECONCILIATION: "riconciliazione",
+}
+
+
+REJECT_REASON_TEXT = {
+    "insufficient_balance": "saldo insufficiente",
+    "would_trigger_immediately": "lo stop scatterebbe subito",
+    "would_match_immediately": "il target è già stato raggiunto",
+    "filter": "quantità o prezzo fuori dai limiti del simbolo",
+    "rate_limit": "troppe richieste all'exchange",
+    "auth": "chiave API rifiutata",
+    "other": "rifiuto dell'exchange",
+}
+
+
+def reject_reason(reason: str | None) -> str:
+    """Italian text for a ``RejectReason`` value."""
+    return REJECT_REASON_TEXT.get(reason or "other", REJECT_REASON_TEXT["other"])
+
+
+def num(value: Decimal, places: int | None = None) -> str:
+    """Italian number format: 90.012,5 (thousands with dots, decimal comma)."""
+    if places is not None:
+        value = value.quantize(Decimal(1).scaleb(-places))
+    text = canonical_str(value) if places is None else format(value, "f")
+    sign = "-" if text.startswith("-") else ""
+    text = text.lstrip("-")
+    integer, _, fraction = text.partition(".")
+    groups: list[str] = []
+    while len(integer) > 3:
+        groups.insert(0, integer[-3:])
+        integer = integer[:-3]
+    groups.insert(0, integer)
+    result = ".".join(groups)
+    return f"{sign}{result},{fraction}" if fraction else f"{sign}{result}"
+
+
+def money(value: Decimal, quote: str) -> str:
+    sign = "+" if value > 0 else ""
+    return f"{sign}{num(value, 2)} {quote}"
+
+
+def tag(mode: Mode) -> str:
+    return {Mode.PAPER: "PAPER", Mode.TESTNET: "TESTNET", Mode.LIVE: "LIVE"}[mode]
+
+
+def local_time(moment: datetime) -> str:
+    return moment.astimezone(ROME).strftime("%d/%m %H:%M")
+
+
+def entry_opened(
+    mode: Mode,
+    symbol: str,
+    strategy: str,
+    quantity: Decimal,
+    price: Decimal,
+    stop: Decimal,
+    take_profit: Decimal | None,
+    risk: Decimal,
+    quote: str,
+) -> str:
+    target = f" · target {num(take_profit)}" if take_profit is not None else ""
+    return (
+        f"{tag(mode)} · ✅ Ingresso {symbol} ({strategy})\n"
+        f"{num(quantity)} @ {num(price)} · stop {num(stop)}{target}\n"
+        f"Rischio {money(risk, quote).lstrip('+')}"
+    )
+
+
+def entry_not_filled(mode: Mode, symbol: str, strategy: str) -> str:
+    return f"{tag(mode)} · Ingresso {symbol} ({strategy}) non eseguito: prezzo oltre il limite."
+
+
+def entry_cancelled(mode: Mode, symbol: str, strategy: str, detail: str) -> str:
+    return f"{tag(mode)} · Ingresso {symbol} ({strategy}) annullato prima dell'invio: {detail}."
+
+
+def order_rejected(mode: Mode, symbol: str, what: str, detail: str) -> str:
+    return f"{tag(mode)} · ⚠️ {what} {symbol} rifiutato dall'exchange: {detail}"
+
+
+def position_closed(
+    mode: Mode, symbol: str, strategy: str, reason: CloseReason, pnl: Decimal, quote: str
+) -> str:
+    return (
+        f"{tag(mode)} · Chiusa {symbol} ({strategy}): {CLOSE_REASON_TEXT[reason]}\n"
+        f"PnL {money(pnl, quote)}"
+    )
+
+
+def protection_failed(mode: Mode, symbol: str, detail: str) -> str:
+    return f"{tag(mode)} · 🛑 {symbol}: stop non piazzato ({detail}). Uscita a mercato in corso."
+
+
+def unprotected(mode: Mode, symbol: str, detail: str) -> str:
+    return f"{tag(mode)} · 🛑 {symbol}: posizione SENZA stop confermato ({detail}). Riprovo."
+
+
+def order_unknown(mode: Mode, symbol: str, client_order_id: str) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ {symbol}: esito dell'ordine {client_order_id} sconosciuto. "
+        "Simbolo bloccato finché non lo ritrovo."
+    )
+
+
+def close_failed(mode: Mode, symbol: str, detail: str) -> str:
+    return f"{tag(mode)} · 🛑 {symbol}: chiusura non riuscita. {detail}"
+
+
+def needs_attention(mode: Mode, symbol: str, detail: str) -> str:
+    return f"{tag(mode)} · 🛑 {symbol}: serve il tuo intervento. {detail}"
+
+
+def kill_switch(mode: Mode, what: str, loss_pct: Decimal, until: datetime | None) -> str:
+    end = f" fino al {local_time(until)}" if until is not None else ": sblocco solo manuale"
+    return (
+        f"{tag(mode)} · 🛑 KILL SWITCH ({what}, -{num(loss_pct, 2)}%). "
+        f"Nuovi ingressi bloccati{end}. Le posizioni restano protette dai loro stop."
+    )
+
+
+def circuit_breaker(mode: Mode, errors: int, minutes: int) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ {errors} errori consecutivi dall'exchange: "
+        f"niente nuovi ingressi per {minutes} minuti."
+    )
+
+
+def engine_silent(mode: Mode, seconds: int) -> str:
+    return f"{tag(mode)} · ⚠️ L'engine non dà segni di vita da {seconds} secondi."
+
+
+def database_down(mode: Mode, seconds: int) -> str:
+    return (
+        f"{tag(mode)} · 🛑 Database irraggiungibile da {seconds} secondi: "
+        "ingressi cancellati, le posizioni restano protette dagli stop."
+    )
