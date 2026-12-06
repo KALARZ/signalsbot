@@ -1,6 +1,7 @@
 # Architettura
 
-Versione 0.1 (Fase 1), 3 dicembre 2026. Da approvare prima di iniziare la Fase 2.
+Versione 0.2, 6 dicembre 2026: aggiornata alla fine della Fase 2. La versione 0.1 è stata approvata
+il 3 dicembre; le differenze rispetto a quella sono elencate in §13.
 
 Documenti collegati: [formato del segnale](SIGNAL_SPEC.md), [database](DATABASE.md).
 
@@ -91,7 +92,9 @@ flowchart LR
 ```
 
 Tutti i processi usano lo stesso pacchetto Python (`ksb`) e la stessa immagine Docker, con
-entrypoint diversi.
+entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` (in Fase 3 `ksb telegram`). Lo
+stesso comando `ksb` offre anche le operazioni da terminale (modalità, capitale, stato: vedi il
+README).
 
 | Processo | Contiene | Perché è separato |
 |---|---|---|
@@ -102,9 +105,14 @@ entrypoint diversi.
 | `worker` | backtest lanciati con /backtest | Calcolo pesante, isolato e a bassa priorità |
 | `postgres` | database | Unica fonte di verità |
 
-I processi comunicano solo attraverso PostgreSQL (tabelle più `LISTEN/NOTIFY`). Niente Redis o
-code di messaggi: con qualche segnale all'ora non servono, e un componente in meno è un guasto in
-meno.
+I processi comunicano solo attraverso PostgreSQL: l'engine controlla le tabelle ogni 2 secondi
+(polling, senza `LISTEN/NOTIFY`, che non aggiungerebbe nulla con qualche segnale all'ora). Niente
+Redis o code di messaggi: un componente in meno è un guasto in meno.
+
+La modalità (paper, testnet, live) sta nel database, non in un flag. Engine e guardian la leggono
+all'avvio e la ricontrollano a ogni passo: se cambia, o se il processo perde il suo lock, si
+ricostruiscono da capo nello stesso processo (lock, controlli d'avvio, riconciliazione). Se il
+database non risponde all'avvio, aspettano che torni.
 
 Dato che al go-live non usi TradingView né provider esterni, il processo `api` resta spento: senza
 un endpoint pubblico la superficie d'attacco è molto più piccola. Si accende con un flag di
@@ -162,11 +170,14 @@ protezione. Se Binance rifiuta l'ordine protettivo, si esce subito a mercato (§
   immediata (TradingView chiude la connessione dopo pochi secondi): il segnale viene solo salvato, e
   l'elaborazione è asincrona.
 - **Provider esterni**: `POST /webhooks/providers/{nome}`. Ogni provider è un adapter con un solo
-  metodo (`parse(payload) -> Signal`) registrato per nome, con autenticazione propria (secret o
-  firma HMAC).
-- **Protezioni dell'API**: corpo massimo 16 KB, rate limit per IP e per sorgente, validazione dello
-  schema, risposta 200 anche ai duplicati (così il mittente non ritenta) e nessun dettaglio interno
-  nei messaggi d'errore.
+  metodo (`parse(payload) -> Signal`) registrato per nome. Tutti si autenticano allo stesso modo:
+  firma HMAC-SHA256 del corpo nell'header `X-KSB-Signature`, con un secret per provider
+  (`KSB_PROVIDER_<NOME>_SECRET`). Un provider che manda già il formato v1 non richiede codice.
+- **Protezioni dell'API**: corpo massimo 16 KB, rate limit per IP (separato per le due rotte) e per
+  sorgente, validazione dello schema, risposta 200 anche ai duplicati (così il mittente non
+  ritenta) e nessun dettaglio interno nei messaggi d'errore. Un segnale non valido riceve 422 con i
+  nomi dei campi sbagliati, senza ripeterne i valori; con il database irraggiungibile la risposta
+  è 503, così il mittente ritenta.
 
 ### 5.2 Signal Validator
 
@@ -189,6 +200,14 @@ Controlli in ordine; il primo che fallisce scarta il segnale, con il motivo salv
    produrrebbe una size enorme.
 6. **Deriva del prezzo**: se il prezzo attuale si è già spostato di più del 25% della distanza tra
    prezzo e stop, il segnale è vecchio nei fatti, anche se il timestamp è recente.
+
+Un segnale `close` riduce il rischio, quindi passa solo i controlli su sorgente, strategia (che
+deve accettare quella sorgente), freschezza e duplicati: una strategia spenta, o un simbolo tolto
+dal paniere, può ancora chiudere ciò che ha aperto.
+
+Un segnale che non si può ancora decidere (manca il prezzo, l'exchange non risponde) resta in coda
+e si riesamina al passo successivo, dove la freschezza decide se vale ancora. Un errore inatteso su
+un segnale lo segna come `error`, con un allarme, e non blocca quelli dietro.
 
 ### 5.3 Risk Manager
 
@@ -227,7 +246,8 @@ quantità         = min( rischio_ammesso / perdita_unitaria,
 - Il calcolo usa il prezzo limite e non il prezzo scritto nel segnale: anche se l'ingresso viene
   eseguito al prezzo peggiore ammesso, il rischio non supera quello approvato.
 - **Rischio aperto**: per ogni posizione, quanto si perderebbe dal prezzo attuale allo stop,
-  commissioni e slippage stimato compresi.
+  commissioni e slippage stimato compresi. Gli ingressi già decisi ma non ancora conclusi (in
+  volo, o con esito sconosciuto) tengono prenotati il loro rischio e la loro cassa.
 - **Budget residuo** di un limite di perdita: quanto manca al limite, meno il rischio aperto. Così,
   anche se tutte le posizioni chiudessero sullo stop insieme, nessun limite verrebbe superato: il
   kill switch può scattare solo per gap o slippage oltre gli stop.
@@ -273,9 +293,18 @@ ricostruire anche a distanza di mesi.
 
 ### 5.4 Execution Engine
 
-Interfaccia astratta `BrokerAdapter`. Implementazioni: `BinanceAdapter` (CCXT, sia testnet sia
-mainnet) e `PaperAdapter` (esecuzioni simulate sui prezzi reali). Nei test si usa un exchange
-simulato che riproduce errori di rete, timeout, rifiuti ed esecuzioni parziali.
+Interfaccia astratta `BrokerAdapter`. Implementazioni:
+
+- `BinanceAdapter`, per testnet e mainnet. Usa CCXT per firmare le richieste, distanziarle e
+  conoscere gli URL del testnet, ma chiama gli endpoint REST di Binance con i metodi "raw" di CCXT
+  invece di quelli unificati: il bot si basa sulla semantica esatta di Binance (client order id,
+  LIMIT IOC, STOP_LOSS, liste OCO, esecuzioni nella risposta), che lo strato unificato rimaneggia.
+  Gli errori si traducono qui, dallo stato HTTP e dal codice di Binance.
+- `PaperAdapter`: l'exchange simulato, con regole e prezzi presi dai dati pubblici di Binance
+  (senza chiavi) e lo stato salvato su file a ogni modifica.
+
+Nei test si usa lo stesso exchange simulato, che riproduce errori di rete, timeout, rifiuti,
+esecuzioni parziali e risposte perse.
 
 #### Policy degli ordini (v1)
 
@@ -286,14 +315,19 @@ simulato che riproduce errori di rete, timeout, rifiuti ed esecuzioni parziali.
 - **Protezione**: subito dopo l'esecuzione si piazza un OCO (take profit + stop) se c'è un target,
   altrimenti un solo stop. La quantità è quella effettivamente detenuta, arrotondata allo step. Si
   usa uno stop a mercato quando il simbolo lo permette: uno stop-limit, in un crollo, può restare
-  ineseguito.
+  ineseguito. Se il simbolo non lo permette, si usa uno stop-limit con il limite l'1% sotto lo stop
+  (configurabile).
 - **Uscite** (`close`, /close, /closeall): prima si cancellano gli ordini protettivi, poi si vende a
   mercato. Se la cancellazione fallisce perché lo stop è appena scattato, si verifica lo stato prima
   di vendere: la posizione potrebbe essere già chiusa, e non si vende due volte. Se è la vendita a
   essere rifiutata, o a restare senza esito dopo la procedura descritta sotto, lo stop viene
   ripiazzato subito: la posizione non resta senza protezione.
-- **Trailing stop**: con il trailing nativo di Binance dove possibile, altrimenti spostando lo stop
-  a ogni barra. Si decide in Fase 2, dopo la prova sul testnet.
+- **Trailing stop**: per ora lo sposta il bot. A ogni controllo degli ordini (ogni 15 secondi) lo
+  stop sale dietro il bid più alto visto dall'ingresso, se il nuovo livello supera il vecchio di
+  almeno lo 0,25%; non scende mai. Spostarlo vuol dire cancellare lo stop e piazzarne uno nuovo:
+  per un istante la posizione resta senza stop, e se il nuovo non si può piazzare si esce a
+  mercato, come dopo un ingresso. Il trailing nativo di Binance non si usa: si potrà valutare dopo
+  la prova sul testnet.
 - **Niente ingressi limit "appesi" (GTC)** nella v1. Su Binance spot non hanno una scadenza lato
   exchange: se l'engine si fermasse (o il VPS si riavviasse e restasse in attesa della passphrase)
   e l'ordine venisse eseguito, la posizione resterebbe senza stop per ore. Con gli IOC questo caso
@@ -339,16 +373,18 @@ l'ID da solo non rende sicuro un retry.
 
 | Errore | Trattamento |
 |---|---|
-| Lettura (GET) fallita | retry con backoff esponenziale e jitter, al massimo 5 |
+| Lettura (GET) fallita | al massimo 3 tentativi, con backoff esponenziale e jitter |
 | Invio di un ordine: timeout, rete, 5xx | esito sconosciuto: procedura qui sopra, mai retry cieco |
 | 4xx di business (saldo, filtri, parametri) | esito certo: nessun retry, rifiuto salvato e notificato |
-| 429, rate limit | attesa secondo `Retry-After` e riduzione del ritmo |
-| 418, IP bannato | stop dell'operatività e allarme critico |
-| -1021, timestamp fuori finestra | risincronizzazione dell'orologio; si ripete solo la lettura |
+| 429, rate limit | tutte le richieste ferme per il tempo indicato da `Retry-After` (10 s se manca) |
+| 418, IP bannato | tutte le richieste ferme per il tempo indicato (2 minuti se manca), niente ingressi per almeno 15 minuti, allarme critico |
+| -1021, timestamp fuori finestra | risincronizzazione dell'orologio. Una lettura si ripete subito; un ordine risulta rifiutato (motivo `clock`): un ingresso non si ripete, uno stop si ripiazza al controllo successivo |
 | Errori consecutivi oltre una soglia | circuit breaker: niente ingressi per 15 minuti e allarme |
 
-Rate limit: CCXT con `enableRateLimit` più la lettura degli header di peso di Binance. Con timeframe
-da 1h in su il volume di richieste è molto basso.
+Timeout delle richieste 10 secondi; `recvWindow` 5 secondi, così un ordine che arriva in ritardo
+viene rifiutato da Binance invece di essere eseguito tardi. Rate limit: CCXT con
+`enableRateLimit`. Gli header di peso di Binance non si leggono: con timeframe da 1h in su il
+volume di richieste è molto basso, e 429 e 418 fermano comunque tutte le richieste.
 
 #### Esecuzioni parziali, stop rifiutati, commissioni
 
@@ -372,17 +408,19 @@ Si esegue all'avvio, ogni 60 secondi e dopo ogni ordine `unknown`. Verifica cinq
 
 | | Invariante | Se è violato |
 |---|---|---|
-| I1 | Ogni posizione aperta ha uno stop attivo sull'exchange che copre tutta la quantità | lo stop viene ripiazzato subito, con allarme |
-| I2 | Al massimo una posizione o un ingresso attivi per (strategia, simbolo) | impossibile per costruzione (indice univoco); se succede, allarme |
+| I1 | Ogni posizione aperta ha uno stop attivo sull'exchange che copre tutta la quantità, e non di più | lo stop mancante viene ripiazzato subito, con allarme; uno stop che copre più della posizione venderebbe coin non del bot (il conto è condiviso), quindi viene cancellato e ripiazzato |
+| I2 | Al massimo una posizione o un ingresso attivi per (strategia, simbolo) | impossibile per costruzione (indice univoco); se succede, allarme critico |
 | I3 | Per ogni asset, saldo sull'exchange ≥ somma delle posizioni del bot | allarme, simbolo congelato |
-| I4 | Ogni ordine `KSB-` aperto sull'exchange esiste nel database | importato; se è un ingresso sconosciuto, cancellato |
-| I5 | Nessun ordine senza una decisione del Risk Manager registrata | allarme |
+| I4 | Ogni ordine `KSB-` aperto sull'exchange, della modalità corrente, esiste nel database | un ingresso sconosciuto viene cancellato; un altro ordine sconosciuto resta dov'è (potrebbe proteggere delle coin), il simbolo si blocca e arriva un allarme; un ordine dato per `not_found` che ricompare viene adottato; uno che il database considera concluso viene cancellato |
+| I5 | Ogni posizione nasce da una decisione del Risk Manager registrata | allarme |
 
-Ordini e fill che mancano nel database vengono importati. Tutto ciò che non si può sistemare in modo
-sicuro porta la posizione in `needs_attention`, blocca quel simbolo e chiede il tuo intervento.
+Fill che mancano nel database vengono importati. Tutto ciò che non si può sistemare in modo sicuro
+porta la posizione in `needs_attention`, blocca quel simbolo e chiede il tuo intervento.
 
-All'avvio l'engine resta in stato `reconciling` e non apre posizioni finché la riconciliazione non
-è pulita.
+All'avvio l'engine non apre posizioni finché una riconciliazione non è completa, cioè finché
+l'exchange non ha risposto a tutte le domande. I problemi trovati bloccano solo i simboli
+coinvolti. Vale lo stesso dopo un errore in un passo che tocca gli ordini: niente nuovi ingressi
+finché una riconciliazione non si completa. Protezioni e uscite non aspettano mai.
 
 #### Macchina a stati degli ordini
 
@@ -443,14 +481,19 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 
 - Processo separato e minimale: dipende solo dal database, dalle API di Binance (prezzi pubblici,
   saldi e cancellazioni) e da Telegram per gli allarmi.
-- Ogni 30 secondi controlla gli heartbeat di engine e telegram e calcola l'equity per conto suo,
-  separatamente dall'engine: posizioni dal database, prezzi e saldi letti direttamente
-  dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo).
+- Ogni 30 secondi controlla l'heartbeat dell'engine (quello del processo telegram si aggiunge in
+  Fase 3) e calcola l'equity per conto suo, separatamente dall'engine: posizioni dal database,
+  prezzi letti direttamente dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni,
+  −15% dal massimo).
 - **Se un limite viene superato** scrive nel database lo stato di blocco (`halted`, o `locked` per il
   drawdown), cancella direttamente sull'exchange ogni ordine d'ingresso `KSB-…-E-…` ancora aperto e
   manda un allarme critico. Le posizioni restano aperte con i loro stop (scelta A).
 - **Se l'engine non dà segni di vita da 2 minuti**: allarme. **Se il database non risponde da 2
-  minuti**: allarme diretto su Telegram e cancellazione degli ingressi (fail-closed).
+  minuti**: allarme diretto su Telegram e cancellazione degli ingressi (fail-closed). Anche
+  all'avvio: se il database non risponde, il guardian riprova finché non torna, e dopo 2 minuti
+  manda un allarme diretto.
+- Gli allarmi partono direttamente su Telegram, nel caso il processo telegram sia fermo, e vengono
+  registrati nella coda delle notifiche come già inviati, così non arrivano due volte.
 - Il guardian non apre e non chiude mai posizioni: può solo cancellare ordini d'ingresso. Meno
   poteri ha, meno danni può fare un suo bug.
 - /pause da Telegram scrive lo stato nel database: l'engine smette di aprire posizioni, e il
@@ -468,7 +511,10 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
   dato il comando.
 - /mode live richiede la doppia conferma, preceduta dai controlli pre-live (§7).
 - **Il cambio di modalità è permesso solo senza posizioni né ordini aperti** nella modalità
-  corrente: niente posizioni paper orfane, né posizioni live lasciate senza gestione.
+  corrente: niente posizioni paper orfane, né posizioni live lasciate senza gestione. Fino alla
+  Fase 3 la modalità si cambia da terminale con `ksb mode paper|testnet`, a engine fermo; il
+  guardian si adegua da solo. Con /mode sarà l'engine stesso a eseguire il comando dalla tabella
+  `commands`, con lo stesso controllo.
 - /cancel non cancella gli ordini protettivi: per togliere uno stop si chiude la posizione con
   /close.
 - Le notifiche passano dalla tabella `notifications` (outbox), che il processo telegram svuota con
@@ -497,12 +543,27 @@ Paper è la modalità predefinita. Sul testnet prezzi e liquidità spesso non so
 lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando diventa
 `/mode paper|testnet|live`.
 
+- **Live**: in Fase 2 engine, guardian e CLI lo rifiutano. Si abilita in Fase 5, insieme ai
+  controlli pre-live (§7); le chiavi del conto reale non vengono mai lette prima.
+- **Testnet**: usa solo le chiavi testnet (`KSB_BINANCE_TESTNET_API_KEY` e `_SECRET`), mai quelle
+  reali. Il capitale del bot si registra con `ksb capital deposit`, che non permette di assegnare
+  più del saldo libero del conto.
+- **Paper**: al primo avvio il saldo iniziale del file di configurazione (`paper.initial_balance`)
+  diventa il capitale del bot. Limiti della simulazione, da tenere presenti quando si giudicano i
+  risultati: stop e take profit si controllano solo quando l'engine interroga l'exchange (ogni 15
+  secondi al massimo), quindi un picco più breve sfugge; uno stop scatta al bid di quel momento; le
+  esecuzioni assumono che tutta la quantità sia disponibile al miglior prezzo, il che vale solo per
+  ordini piccoli. In paper il guardian legge solo i prezzi: gli ingressi IOC non restano mai aperti,
+  quindi non c'è nulla da cancellare.
+
 ## 7. Sicurezza
 
 - **Segreti** (chiavi Binance, token Telegram, secret dei webhook, password del database) in un file
   cifrato con AES-256-GCM, con la chiave derivata dalla passphrase tramite scrypt. Dopo un riavvio
   del VPS lanci `ksb unlock` via SSH: i segreti decifrati restano solo in RAM (tmpfs) fino al
-  riavvio successivo. In sviluppo si usano variabili d'ambiente.
+  riavvio successivo. In sviluppo si usano variabili d'ambiente (elenco in `.env.example`). I
+  segreti non passano mai dai log: un filtro maschera i loro valori ovunque compaiano, anche dentro
+  i messaggi d'errore, e le firme delle richieste a Binance.
 - **Controlli pre-live** (proposta): prima di permettere `/mode live`, il bot verifica tramite l'API
   di Binance che la chiave **non** abbia il permesso di prelievo e **abbia** la restrizione per IP.
   Se uno dei due controlli fallisce, rifiuta il passaggio.
@@ -518,6 +579,8 @@ lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando divent
 |---|---|---|
 | Ordine inviato, risposta persa | timeout, 5xx, errore di rete | stato `unknown`, ricerca per client ID, nessun reinvio cieco |
 | Engine in crash a metà flusso | heartbeat, riavvio di Docker | riconciliazione prima di operare; posizioni protette dagli stop |
+| Due engine sullo stesso database | lock esclusivo (advisory lock di PostgreSQL) | il secondo aspetta; chi perde il lock si ferma subito |
+| Modalità cambiata mentre i processi girano | controllo a ogni passo | engine e guardian si ricostruiscono da capo, senza riavvio |
 | VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; nessun allarme automatico, perché il monitor esterno non è previsto (§11) |
 | Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
 | Database irraggiungibile | errori di connessione | nessun ordine, perché non si può salvare prima di inviare; il guardian dà l'allarme e cancella gli ingressi |
@@ -535,31 +598,34 @@ lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando divent
 signalsbot/
 ├── pyproject.toml
 ├── README.md
-├── config/                  YAML: impostazioni, rischio, strategie             (F2, F4)
+├── .env.example             nomi delle variabili d'ambiente, senza valori       (F2)
+├── config/                  settings.example.yaml; settings.yaml resta fuori da git (F2, F4)
 ├── docs/                    architettura, specifiche, runbook
 ├── schemas/                 JSON Schema del segnale ed esempi
-├── scripts/                 utilità: export dello schema, smoke test testnet
+├── scripts/                 export dello schema, smoke test sul testnet         (F1, F2)
 ├── src/ksb/
+│   ├── cli.py               comando ksb: processi e operazioni da terminale     (F2)
 │   ├── core/                Signal, enum, ID ordini, tempo, decimali            (F1)
-│   ├── db/                  modelli SQLAlchemy, tipi, sessioni, repository      (F1, F2)
+│   ├── db/                  modelli SQLAlchemy, tipi, sessioni                  (F1, F2)
 │   ├── config/              caricamento di YAML ed env, validazione             (F2)
-│   ├── ingestion/           webhook TradingView, adapter dei provider           (F2)
+│   ├── ingestion/           salvataggio dei segnali, TradingView, provider      (F2)
 │   ├── validation/          Signal Validator                                    (F2)
 │   ├── risk/                Risk Manager, size, limiti                          (F2)
-│   ├── execution/           engine degli ordini, riconciliazione                (F2)
+│   ├── execution/           ordini, engine, riconciliazione, circuit breaker    (F2)
 │   │   └── adapters/        BrokerAdapter, Binance (CCXT), Paper                (F2)
 │   ├── sim/                 exchange simulato per test e paper                  (F2)
-│   ├── portfolio/           posizioni, PnL, equity                              (F2)
+│   ├── portfolio/           contabilità delle posizioni, equity, limiti di perdita (F2)
 │   ├── guardian/            kill switch e watchdog                              (F2)
-│   ├── api/                 app FastAPI dei webhook                             (F2)
-│   ├── observability/       log strutturati, audit                              (F2)
-│   ├── security/            segreti cifrati, redazione dei log                  (F2, F5)
+│   ├── api/                 app FastAPI dei webhook, rate limiter               (F2)
+│   ├── runtime/             costruzione dei processi, ciclo dell'engine, lock,
+│   │                        pipeline dei segnali, operazioni (modalità, capitale) (F2)
+│   ├── observability/       log strutturati e redazione, audit, notifiche, heartbeat (F2)
+│   ├── security/            segreti cifrati, ksb unlock                         (F5)
 │   ├── telegram_bot/        bot di controllo                                    (F3)
 │   ├── strategies/          strategie                                           (F4)
 │   └── backtest/            backtest walk-forward e report                      (F4)
-├── tests/
-│   ├── unit/
-│   └── db/
+├── tests/                   un test per modulo; support/ con exchange simulato,
+│                            Binance finto (HTTP) e orologio controllabile
 └── docker/                  Dockerfile, compose, reverse proxy                  (F5)
 ```
 
@@ -598,3 +664,52 @@ Non erano nella specifica iniziale. Approvate il 3 dicembre 2026, tranne la 6:
   verranno rifiutati per saldo insufficiente.
 - **Commissioni senza BNB.** Lascia spenta su Binance l'opzione che paga le commissioni in BNB. Se
   fosse accesa, il bot le contabilizzerebbe comunque in modo corretto.
+
+## 13. Differenze rispetto alla versione 0.1
+
+Scelte fatte durante la Fase 2, già riportate nelle sezioni indicate:
+
+| | Versione 0.1 | Ora | Dove |
+|---|---|---|---|
+| 1 | Processi avvisati con `LISTEN/NOTIFY` | polling della tabella dei segnali ogni 2 secondi | §3 |
+| 2 | Cambio di modalità a processi accesi, lock perso: non descritti | il processo si ricostruisce da solo; all'avvio aspetta il database | §3 |
+| 3 | Riconciliazione d'avvio "pulita" prima di operare | basta una riconciliazione completa; i problemi bloccano solo i simboli coinvolti | §5.4 |
+| 4 | I4: ogni ordine `KSB-` sconosciuto viene importato | solo gli ingressi sconosciuti si cancellano; gli altri restano, con simbolo bloccato e allarme | §5.4 |
+| 5 | I1: solo stop mancanti | anche lo stop che copre più della posizione viene sostituito | §5.4 |
+| 6 | I5 sugli ordini | I5 sulle posizioni: ognuna nasce da una decisione registrata | §5.4 |
+| 7 | Trailing: nativo di Binance o a ogni barra, da decidere | spostato dal bot ogni 15 secondi, di almeno lo 0,25%; per un istante senza stop | §5.4 |
+| 8 | Stop-limit senza dettagli | limite all'1% sotto lo stop, quando lo stop a mercato non è ammesso | §5.4 |
+| 9 | Letture: fino a 5 tentativi; header di peso letti | 3 tentativi; header di peso non letti | §5.4 |
+| 10 | -1021: si ripete la lettura | in più, l'ordine risulta rifiutato con motivo `clock` | §5.4 |
+| 11 | CCXT, senza dettagli | endpoint REST di Binance tramite i metodi raw di CCXT | §5.4 |
+| 12 | Segnali `close` con tutti i controlli | `close` controllati solo su sorgente, strategia, freschezza e duplicati | §5.2 |
+| 13 | Errore su un segnale: non previsto | il segnale va in `error` con allarme, gli altri proseguono | §5.2 |
+| 14 | Rischio aperto delle sole posizioni | anche gli ingressi in volo tengono prenotati rischio e cassa | §5.3 |
+| 15 | Provider con secret o firma HMAC | sempre firma HMAC-SHA256 nell'header `X-KSB-Signature` | §5.1 |
+| 16 | Risposte dell'API: 200 e "nessun dettaglio" | in più 422 con i soli nomi dei campi, 503 se il database non risponde | §5.1 |
+| 17 | Guardian: heartbeat di engine e telegram | solo l'engine finché non esiste il processo telegram (Fase 3) | §5.7 |
+| 18 | Allarmi del guardian anche diretti | diretti, e registrati nella coda come già inviati | §5.7 |
+| 19 | Modalità da Telegram | fino alla Fase 3 da terminale, a engine fermo; live rifiutato fino alla Fase 5 | §5.8, §6 |
+| 20 | Capitale paper non definito | `paper.initial_balance` registrato al primo avvio | §6 |
+| 21 | Cartelle previste | in più `runtime/` e `cli.py`; `security/` rinviata alla Fase 5 | §9 |
+
+Aggiunte non previste nella versione 0.1, fatte perché servono a far girare e collaudare la Fase 2
+senza Telegram:
+
+- il comando `ksb` con `db init`, `engine`, `guardian`, `api`, `mode`, `capital`, `signal inject` e
+  `status` (uso nel README);
+- `scripts/testnet_smoke.py`: ordini veri sul testnet di Binance per verificare che l'adapter
+  interpreti bene risposte ed errori reali;
+- `config/settings.example.yaml` e `.env.example`.
+
+Limiti noti, da rivedere nelle fasi indicate:
+
+- Il simulatore non riproduce il filtro `PERCENT_PRICE_BY_SIDE` di Binance. I prezzi usati dal bot
+  stanno molto dentro i suoi margini; se Binance rifiutasse uno stop per quel filtro, la posizione
+  verrebbe chiusa a mercato.
+- Permessi della chiave (niente prelievi) e restrizione per IP non sono ancora verificati dal bot:
+  arrivano con i controlli pre-live (Fase 5), insieme al live.
+- L'API si fida degli header del proxy solo da 127.0.0.1: con il reverse proxy in Docker (Fase 5)
+  andrà indicato il suo indirizzo, altrimenti l'allowlist di TradingView rifiuterebbe tutto.
+- Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso si collauda con un file
+  di configurazione in USDT.

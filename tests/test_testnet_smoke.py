@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 from scripts import testnet_smoke as smoke
 
@@ -20,6 +21,7 @@ from tests.support.clock import FakeClock
 
 D = Decimal
 SYMBOL = "BTC/USDT"
+EXAMPLE_SETTINGS = Path(__file__).resolve().parents[1] / "config" / "settings.example.yaml"
 CHECKS = [
     "regole del simbolo",
     "prezzo",
@@ -138,3 +140,29 @@ def test_a_symbol_missing_from_the_testnet_stops_before_any_order() -> None:
 
     assert not passed and report.failures == ["prova interrotta"]
     assert exchange.orders == []
+
+
+def test_the_basket_check_names_the_missing_pairs_and_their_usdt_alternatives() -> None:
+    exchange = _exchange()  # BTC/USDT
+    for symbol in ("BTC/USDC", "ETH/USDC", "SOL/USDT"):
+        exchange.add_symbol(factories.rules(symbol), bid=D("99"), ask=D("100"))
+    lines: list[str] = []
+    report = smoke.Report(lines.append)
+
+    smoke.check_basket(exchange, str(EXAMPLE_SETTINGS), report)
+
+    assert report.failures == [f"paniere di {EXAMPLE_SETTINGS} quotato sul testnet"]
+    assert "mancano: SOL/USDC, BNB/USDC, XRP/USDC" in lines[0]
+    assert lines[1].strip() == "in USDT esistono: SOL/USDT"
+
+
+def test_the_basket_check_passes_when_every_pair_is_listed() -> None:
+    exchange = _exchange()
+    for base in ("BTC", "ETH", "SOL", "BNB", "XRP"):
+        exchange.add_symbol(factories.rules(f"{base}/USDC"), bid=D("99"), ask=D("100"))
+    lines: list[str] = []
+    report = smoke.Report(lines.append)
+
+    smoke.check_basket(exchange, str(EXAMPLE_SETTINGS), report)
+
+    assert report.failures == [] and len(lines) == 1

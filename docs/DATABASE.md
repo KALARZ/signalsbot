@@ -96,7 +96,7 @@ Le altre tabelle (`system_state`, `equity_snapshots`, `capital_events`, `notific
 |---|---|---|
 | `signals` | ogni segnale ricevuto, valido o no, con il payload originale (senza segreti) e l'esito | `dedup_key` UNIQUE; indici per la coda e per la ricerca del fingerprint |
 | `risk_decisions` | esito del Risk Manager con tutti gli input: equity, rischio aperto, prezzi, limiti, hash della configurazione | deve riferirsi a un segnale o a un comando |
-| `positions` | posizione di una strategia su un simbolo; quantità al netto delle commissioni pagate nell'asset base | **una sola posizione non chiusa per (mode, venue, strategy, symbol)**; `closed_at` obbligatorio se chiusa; versione per il locking ottimistico |
+| `positions` | posizione di una strategia su un simbolo; quantità al netto delle commissioni pagate nell'asset base; costo di carico (`cost_basis_quote`, commissioni comprese) e massimo dal quale parte il trailing stop (`trail_high`) | **una sola posizione non chiusa per (mode, venue, strategy, symbol)**; `closed_at` obbligatorio se chiusa; versione per il locking ottimistico |
 | `orders` | ogni ordine, salvato prima dell'invio, con ruolo, stato e tentativi | `client_order_id` UNIQUE; la posizione deve esistere; versione |
 | `fills` | ogni esecuzione con prezzo, quantità e commissione (e la valuta della commissione) | UNIQUE su (mode, venue, symbol, exchange_trade_id): importare due volte lo stesso trade non ha effetto |
 | `equity_snapshots` | equity ogni 5 minuti, calcolata dall'engine e, separatamente, dal guardian | indice su (mode, ts) |
