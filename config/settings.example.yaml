@@ -1,0 +1,85 @@
+# Impostazioni di Kalarz Signals BOT.
+#
+# Copia questo file in config/settings.yaml (escluso da git) e adattalo.
+# Qui non vanno segreti: chiavi, token e URL del database arrivano solo da variabili
+# d'ambiente (vedi .env.example).
+# Una chiave sconosciuta è un errore, non viene ignorata. Decimali con il punto.
+# Le chiavi omesse prendono i valori predefiniti di src/ksb/config/settings.py.
+
+venue: binance
+quote_asset: USDC
+
+# Paniere: tutti i simboli quotati in quote_asset. La scelta definitiva arriva con le
+# strategie (Fase 4). L'engine non parte se un simbolo non è quotato sull'exchange.
+# Sul testnet alcune coppie in USDC possono mancare: in quel caso usa un file a parte
+# con quote_asset: USDT e simboli in USDT, e passalo con --config (o KSB_CONFIG).
+symbols:
+  - BTC/USDC
+  - ETH/USDC
+  - SOL/USDC
+  - BNB/USDC
+  - XRP/USDC
+
+timeframes: [1h, 4h, 1d]
+
+# Da dove possono arrivare i segnali. max_age_seconds: oltre questa età un segnale è scartato.
+sources:
+  internal: {enabled: true, max_age_seconds: 300}
+  tradingview: {enabled: false, max_age_seconds: 120}
+
+# Strategie autorizzate a operare. Fino alla Fase 4 serve solo quella per i segnali manuali
+# (ksb signal inject), che passano da Validator e Risk Manager come tutti gli altri.
+strategies:
+  manual:
+    enabled: true
+    sources: [internal]
+
+# Limiti in vigore (percentuali dell'equity). Da Telegram (Fase 3) si potranno cambiare,
+# ma mai oltre risk_hard_caps, che si alzano solo modificando questo file sul server.
+risk_limits:
+  risk_per_trade_pct: 1
+  max_open_risk_pct: 3
+  max_open_positions: 5
+  max_notional_pct: 30
+  max_asset_exposure_pct: 40
+  daily_loss_limit_pct: 3      # kill switch: perdita nelle ultime 24 ore
+  weekly_loss_limit_pct: 6     # kill switch: perdita negli ultimi 7 giorni
+  max_drawdown_pct: 15         # blocco con sblocco manuale
+  max_entry_slippage_pct: 0.5
+
+risk_hard_caps:
+  risk_per_trade_pct: 2
+  max_open_risk_pct: 6
+  max_open_positions: 10
+  max_notional_pct: 50
+  max_asset_exposure_pct: 60
+  daily_loss_limit_pct: 5
+  weekly_loss_limit_pct: 10
+  max_drawdown_pct: 25
+  max_entry_slippage_pct: 1
+
+sizing:
+  fee_rate_pct: 0.1            # commissione taker di Binance senza sconto BNB
+  stop_slippage_pct: 0.5       # slittamento ipotizzato quando scatta lo stop
+  cash_reserve_pct: 2          # liquidità che il bot non investe mai
+
+guardian:
+  interval_seconds: 30
+
+# API dei webhook (TradingView e provider): spenta finché non serve.
+api:
+  enabled: false
+  host: 127.0.0.1
+  port: 8080
+
+telegram:
+  # User ID Telegram autorizzati (numeri, non username): gli altri vengono ignorati.
+  allowed_user_ids: []
+
+# Paper trading: conto simulato sui prezzi reali di Binance. Usa un saldo simile al capitale
+# che pensi di assegnare al bot. Lo stato si salva in state_path e sopravvive ai riavvii.
+paper:
+  initial_balance: 10000
+  state_path: data/paper_exchange.json
+
+report_timezone: Europe/Rome

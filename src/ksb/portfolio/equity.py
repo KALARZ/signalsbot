@@ -86,6 +86,29 @@ def allocated_capital(session: Session, mode: Mode) -> Decimal:
     return sum(amounts, ZERO)
 
 
+def realized_pnl(session: Session, mode: Mode, venue: str) -> Decimal:
+    amounts = session.scalars(
+        select(Position.realized_pnl).where(Position.mode == mode).where(Position.venue == venue)
+    )
+    return sum(amounts, ZERO)
+
+
+def book_cash(session: Session, mode: Mode, venue: str) -> Decimal:
+    """Quote currency the bot owns and has not invested, from its books alone (no prices).
+
+    The same as ``Valuation.cash``.
+    """
+    invested = session.scalars(
+        select(Position.cost_basis_quote)
+        .where(Position.mode == mode)
+        .where(Position.venue == venue)
+        .where(Position.status.in_(HELD_STATUSES))
+        .where(Position.quantity > 0)
+    )
+    owned = allocated_capital(session, mode) + realized_pnl(session, mode, venue)
+    return owned - sum(invested, ZERO)
+
+
 def capital_flows(session: Session, mode: Mode, after: datetime, until: datetime) -> Decimal:
     amounts = session.scalars(
         select(CapitalEvent.amount)
@@ -106,14 +129,6 @@ def value_portfolio(
     venue: str,
 ) -> Valuation:
     """Value the positions of the bot. Fee rate and stop slippage are fractions (0.001 = 0.1%)."""
-    realized = sum(
-        session.scalars(
-            select(Position.realized_pnl)
-            .where(Position.mode == mode)
-            .where(Position.venue == venue)
-        ),
-        ZERO,
-    )
     held = session.scalars(
         select(Position)
         .where(Position.mode == mode)
@@ -150,7 +165,7 @@ def value_portfolio(
         )
     return Valuation(
         allocated_capital=allocated_capital(session, mode),
-        realized_pnl=realized,
+        realized_pnl=realized_pnl(session, mode, venue),
         unrealized_pnl=sum((m.unrealized for m in marks), ZERO),
         positions_value=sum((m.value for m in marks), ZERO),
         open_cost_basis=sum((m.cost_basis for m in marks), ZERO),

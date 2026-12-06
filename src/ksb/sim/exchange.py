@@ -635,16 +635,18 @@ class SimExchange(BrokerAdapter):
 
     def to_state(self) -> dict[str, Any]:
         """Serializable state, so paper trading survives restarts."""
+        order, trade = next(self._order_ids), next(self._trade_ids)
+        order_list = next(self._list_ids)
+        # next() consumed the values: restart the counters there, so saving changes nothing.
+        self._order_ids = itertools.count(order)
+        self._trade_ids = itertools.count(trade)
+        self._list_ids = itertools.count(order_list)
         return {
             "free": {k: str(v) for k, v in self.free.items() if v},
             "locked": {k: str(v) for k, v in self.locked.items() if v},
             "list_locks": {k: str(v) for k, v in self.list_locks.items()},
             "orders": [_order_to_dict(o) for o in self.orders],
-            "counters": {
-                "order": next(self._order_ids),
-                "trade": next(self._trade_ids),
-                "list": next(self._list_ids),
-            },
+            "counters": {"order": order, "trade": trade, "list": order_list},
         }
 
     def load_state(self, state: dict[str, Any]) -> None:

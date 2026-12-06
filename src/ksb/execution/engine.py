@@ -246,8 +246,9 @@ class ExecutionEngine:
                 if cap is None:
                     return ProtectOutcome.UNKNOWN
                 continue
-            if outcome.reason in (RejectReason.RATE_LIMIT, RejectReason.AUTH):
-                # Selling would fail for the same reason: alert and retry at the next poll.
+            if outcome.reason in (RejectReason.RATE_LIMIT, RejectReason.AUTH, RejectReason.CLOCK):
+                # Transient: alert and retry at the next poll. Selling now would fail too
+                # (rate limit, refused key) or is not needed (the clock has been resynced).
                 with self.db.transaction() as s:
                     detail = messages.reject_reason(outcome.reason)
                     self._alert_unprotected(s, position_id, detail)

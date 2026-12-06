@@ -34,6 +34,7 @@ REJECT_REASON_TEXT = {
     "filter": "quantità o prezzo fuori dai limiti del simbolo",
     "rate_limit": "troppe richieste all'exchange",
     "auth": "chiave API rifiutata",
+    "clock": "orologio non allineato con l'exchange",
     "other": "rifiuto dell'exchange",
 }
 
@@ -299,6 +300,13 @@ def database_down(mode: Mode, seconds: int) -> str:
     return (
         f"{tag(mode)} · 🛑 Database irraggiungibile da {seconds} secondi: "
         "ingressi cancellati, le posizioni restano protette dagli stop."
+    )
+
+
+def database_down_at_start(process: str, seconds: int) -> str:
+    return (
+        f"🛑 Il {process} non riesce a partire: database irraggiungibile da {seconds} secondi. "
+        "Riprovo finché non torna."
     )
 
 

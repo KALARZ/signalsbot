@@ -165,6 +165,7 @@ class RejectReason(StrEnum):
     FILTER = "filter"  # price, quantity or notional outside the symbol rules
     RATE_LIMIT = "rate_limit"
     AUTH = "auth"
+    CLOCK = "clock"  # timestamp outside the exchange's window: not processed, clock resynced
     OTHER = "other"
 
 

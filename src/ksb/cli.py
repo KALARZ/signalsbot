@@ -1,0 +1,515 @@
+"""Command line: the long-running processes and the operator's commands.
+
+    ksb db init                        create the tables (the mode starts as paper)
+    ksb engine | guardian | api        run a process until SIGTERM or Ctrl-C
+    ksb mode paper|testnet             change the mode (engine stopped, nothing open)
+    ksb capital show | deposit N | withdraw N
+    ksb signal inject buy|close SYMBOL --strategy NAME [...]
+    ksb status
+
+Settings come from the YAML file (``--config``, else ``$KSB_CONFIG``, else
+config/settings.yaml); secrets from environment variables only.
+
+Exit codes: 0 done, or stopped on request; 1 unexpected error; 2 refused: the
+configuration, the command or the state must be fixed first, and starting
+again as it is would not help.
+
+The engine and the guardian follow the mode stored in the database. When it
+changes, or when the process loses its lock, everything is dropped and built
+again from scratch: wait for the lock, startup checks, reconciliation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from decimal import Decimal
+from types import FrameType
+from typing import Protocol
+
+from ksb.config.settings import Secrets, Settings, load_settings
+from ksb.core.enums import Action, CapitalEventKind, EntryOrderType, Mode, SignalStatus, Timeframe
+from ksb.core.timeutil import Clock, SystemClock
+from ksb.db.session import DATABASE_DOWN, Database
+from ksb.execution.adapters.base import ExchangeError
+from ksb.guardian.service import DirectAlerts
+from ksb.observability import messages
+from ksb.observability.logging import configure_logging, get_logger
+from ksb.runtime import admin, factory
+from ksb.runtime.errors import LockLost, ModeChanged, StartupRefused
+from ksb.runtime.locks import lock_for
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_REFUSED = 2
+DEFAULT_CONFIG = "config/settings.yaml"
+ACTOR = "cli"
+DB_RETRY_SECONDS = 5.0
+LOCK_LOST_PAUSE_SECONDS = 30.0
+VERDICT_WAIT_SECONDS = 30.0
+VERDICTS = {  # final statuses of a signal
+    SignalStatus.PROCESSED: "eseguito",
+    SignalStatus.REJECTED: "scartato",
+    SignalStatus.ERROR: "errore durante l'esecuzione, vedi le notifiche",
+}
+NUMBER = re.compile(r"^\d{1,20}(\.\d{1,18})?$")  # no sign, no exponent: "1e5" is a typo here
+
+log = get_logger("cli")
+
+
+class Service(Protocol):
+    def run(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+# ====================================================================== processes
+
+
+def wait_for_mode(
+    db: Database,
+    stopping: threading.Event,
+    *,
+    process: str,
+    alerts: DirectAlerts | None = None,
+    alert_after: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Mode | None:
+    """The mode in the database, waiting while it cannot be reached. None if asked to stop."""
+    started = monotonic()
+    alerted = False
+    while not stopping.is_set():
+        try:
+            return factory.read_mode(db)
+        except DATABASE_DOWN as exc:
+            waited = monotonic() - started
+            log.warning("database_unavailable", process=process, error=type(exc).__name__)
+            due = alert_after is not None and waited >= alert_after
+            if alerts is not None and due and not alerted:
+                alerted = True
+                if not alerts.send(messages.database_down_at_start(process, int(waited))):
+                    log.error("database_down_alarm_not_delivered", process=process)
+            stopping.wait(DB_RETRY_SECONDS)
+    return None
+
+
+def serve(
+    db: Database,
+    build: Callable[[Mode], Service],
+    *,
+    process: str,
+    stopping: threading.Event,
+    alerts: DirectAlerts | None = None,
+    alert_after: float | None = None,
+) -> int:
+    """Run ``process`` in the mode of the database until SIGTERM or SIGINT."""
+    current: list[Service] = []
+
+    def on_signal(signum: int, _frame: FrameType | None) -> None:
+        log.info("stop_requested", process=process, signal=signum)
+        stopping.set()
+        for service in current:
+            service.stop()
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        while not stopping.is_set():
+            mode = wait_for_mode(
+                db, stopping, process=process, alerts=alerts, alert_after=alert_after
+            )
+            if mode is None:
+                break
+            service = build(mode)
+            current[:] = [service]
+            if stopping.is_set():
+                break
+            try:
+                service.run()
+            except ModeChanged as exc:
+                log.warning("restarting", process=process, reason=str(exc))
+                continue
+            except LockLost as exc:
+                log.error("lock_lost", process=process, reason=str(exc))
+                stopping.wait(LOCK_LOST_PAUSE_SECONDS)
+                continue
+            break
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    log.info("process_stopped", process=process)
+    return EXIT_OK
+
+
+def cmd_engine(args: argparse.Namespace, secrets: Secrets) -> int:
+    settings = read_settings(args)
+    db = factory.open_database(secrets)
+    clock = SystemClock()
+
+    def build(mode: Mode) -> Service:
+        return factory.build_engine(
+            db=db, settings=settings, secrets=secrets, mode=mode, clock=clock
+        )
+
+    return serve(db, build, process="engine", stopping=threading.Event())
+
+
+def cmd_guardian(args: argparse.Namespace, secrets: Secrets) -> int:
+    settings = read_settings(args)
+    db = factory.open_database(secrets)
+    clock = SystemClock()
+    alerts = factory.direct_alerts(settings, secrets)
+
+    def build(mode: Mode) -> Service:
+        return factory.build_guardian(
+            db=db, settings=settings, secrets=secrets, mode=mode, clock=clock, alerts=alerts
+        )
+
+    return serve(
+        db,
+        build,
+        process="guardian",
+        stopping=threading.Event(),
+        alerts=alerts,
+        alert_after=settings.guardian.db_timeout_seconds,
+    )
+
+
+def cmd_api(args: argparse.Namespace, secrets: Secrets) -> int:
+    import uvicorn
+
+    settings = read_settings(args)
+    db = factory.open_database(secrets)
+    app = factory.build_api(db=db, settings=settings, secrets=secrets, clock=SystemClock())
+    try:
+        factory.read_mode(db)
+    except DATABASE_DOWN:
+        log.warning("database_unavailable", process="api")  # requests get 503 until it is back
+    uvicorn.run(
+        app,
+        host=settings.api.host,
+        port=settings.api.port,
+        proxy_headers=True,  # the client address comes from the reverse proxy on this host
+        forwarded_allow_ips="127.0.0.1",
+        server_header=False,
+        log_config=None,  # the standard logging set up by configure_logging, with redaction
+    )
+    return EXIT_OK
+
+
+# ====================================================================== operator
+
+
+def cmd_db_init(args: argparse.Namespace, secrets: Secrets) -> int:
+    db = factory.open_database(secrets)
+    db.create_schema()
+    print(f"Database pronto. Modalità: {factory.read_mode(db).value}.")
+    return EXIT_OK
+
+
+def cmd_mode(args: argparse.Namespace, secrets: Secrets) -> int:
+    target = Mode(args.target)
+    if target is Mode.LIVE:
+        raise admin.Refused(factory.LIVE_REFUSED)
+    db = factory.open_database(secrets)
+    lock = lock_for(db.engine, "engine")
+    if not lock.acquire():
+        raise admin.Refused("l'engine è in funzione: fermalo prima di cambiare modalità")
+    try:
+        previous = admin.switch_mode(db, target, actor=ACTOR, clock=SystemClock())
+    finally:
+        lock.release()
+    if previous is target:
+        print(f"La modalità è già {target.value}.")
+    else:
+        print(
+            f"Modalità cambiata: {previous.value} → {target.value}. "
+            "Avvia l'engine; il guardian si adegua da solo."
+        )
+    return EXIT_OK
+
+
+def cmd_capital(args: argparse.Namespace, secrets: Secrets) -> int:
+    settings = read_settings(args)
+    asset = settings.quote_asset
+    db = factory.open_database(secrets)
+    if args.action == "show":
+        print_capital(admin.capital_view(db), asset)
+        return EXIT_OK
+
+    amount = parse_number(args.amount, "importo")
+    kind = CapitalEventKind.DEPOSIT if args.action == "deposit" else CapitalEventKind.WITHDRAWAL
+    clock = SystemClock()
+    mode = factory.read_mode(db)
+    admin.check_capital_mode(mode)
+    free = None
+    if kind is CapitalEventKind.DEPOSIT:
+        free = free_balance(settings, secrets, clock)
+    before = admin.capital_view(db)
+    after = before.allocated + (amount if kind is CapitalEventKind.DEPOSIT else -amount)
+    verb = "Deposito" if kind is CapitalEventKind.DEPOSIT else "Prelievo"
+    print(
+        f"{verb} di {messages.num(amount)} {asset} in modalità {mode.value}: il capitale "
+        f"assegnato al bot passa da {messages.num(before.allocated)} "
+        f"a {messages.num(after)} {asset}."
+    )
+    if free is not None:
+        print(f"Saldo libero di {asset} sul conto: {messages.num(free)}.")
+    if not args.yes and not confirm():
+        print("Annullato: nulla è stato registrato.")
+        return EXIT_OK
+    view = admin.record_capital(
+        db,
+        mode=mode,
+        kind=kind,
+        amount=amount,
+        asset=asset,
+        free_balance=free,
+        actor=ACTOR,
+        clock=clock,
+        note=args.note,
+    )
+    print("Registrato.")
+    print_capital(view, asset)
+    return EXIT_OK
+
+
+def free_balance(settings: Settings, secrets: Secrets, clock: Clock) -> Decimal:
+    """The account's free quote balance on the testnet (the only mode with deposits now)."""
+    balances = factory.testnet_exchange(settings, secrets, clock).fetch_balances()
+    entry = balances.get(settings.quote_asset)
+    return Decimal(0) if entry is None else entry.free
+
+
+def confirm() -> bool:
+    if not sys.stdin.isatty():
+        raise admin.Refused("serve una conferma: aggiungi --yes per procedere senza terminale")
+    try:
+        return input("Confermi? Scrivi 'si' per procedere: ").strip().lower() in ("si", "sì")
+    except EOFError:
+        return False
+
+
+def cmd_signal_inject(args: argparse.Namespace, secrets: Secrets) -> int:
+    db = factory.open_database(secrets)
+    clock = SystemClock()
+    stored = admin.inject_signal(
+        db,
+        strategy=args.strategy,
+        symbol=args.symbol,
+        action=Action(args.action),
+        timeframe=Timeframe(args.timeframe),
+        clock=clock,
+        order_type=EntryOrderType(args.order_type),
+        price=optional_number(args.price, "--price"),
+        stop_loss=optional_number(args.stop, "--stop"),
+        take_profit=optional_number(args.take_profit, "--take-profit"),
+        trailing_stop_pct=optional_number(args.trailing, "--trailing"),
+    )
+    if stored.duplicate:
+        print(f"Segnale già presente (id {stored.record_id}): non salvato di nuovo.")
+        return EXIT_OK
+    print(f"Segnale salvato (id {stored.record_id}).")
+    if args.no_wait:
+        return EXIT_OK
+    status, reason = wait_for_verdict(db, stored.record_id)
+    if status is SignalStatus.RECEIVED:
+        print(
+            f"Nessun esito dopo {int(VERDICT_WAIT_SECONDS)} secondi: l'engine è in funzione? "
+            "Il segnale resta in coda finché non scade."
+        )
+    elif status is SignalStatus.APPROVED:
+        print("Approvato, esecuzione ancora in corso: controlla con 'ksb status'.")
+    else:
+        print(f"Esito: {VERDICTS[status]}" + (f" ({reason})" if reason else "") + ".")
+    return EXIT_OK
+
+
+def wait_for_verdict(
+    db: Database,
+    record_id: int,
+    *,
+    timeout: float = VERDICT_WAIT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[SignalStatus, str | None]:
+    """The final status of a signal, or the current one after ``timeout`` seconds."""
+    waited = 0.0
+    while True:
+        status, reason = admin.signal_outcome(db, record_id)
+        if status in VERDICTS or waited >= timeout:
+            return status, reason
+        sleep(1.0)
+        waited += 1.0
+
+
+def cmd_status(args: argparse.Namespace, secrets: Secrets) -> int:
+    settings = read_settings(args)
+    asset = settings.quote_asset
+    clock = SystemClock()
+    info = admin.status(factory.open_database(secrets), clock)
+    now = clock.now()
+    print(f"Modalità: {info.mode.value}")
+    if info.entries_allowed:
+        print("Nuovi ingressi: consentiti")
+    else:
+        print("Nuovi ingressi: BLOCCATI · " + (", ".join(info.blocks) or "kill switch"))
+    for beat in info.processes:
+        ago = int((now - beat.last_beat_at).total_seconds())
+        print(f"{beat.component}: {beat.status}, ultimo segnale di vita {ago} s fa")
+    if not info.processes:
+        print("Processi: nessuno ha mai segnalato la propria attività")
+    if info.equity is not None and info.equity_at is not None:
+        drawdown = messages.num(info.drawdown_pct or Decimal(0), 2)
+        print(
+            f"Equity: {messages.num(info.equity, 2)} {asset} "
+            f"(alle {messages.local_time(info.equity_at)}), drawdown {drawdown}%"
+        )
+    print_capital(info.capital, asset, recent=False)
+    print(f"Posizioni aperte: {len(info.positions)} · ordini non conclusi: {info.open_orders}")
+    for p in info.positions:
+        entry = "-" if p.avg_entry_price is None else price(p.avg_entry_price)
+        stop = "nessuno" if p.stop_loss is None else price(p.stop_loss)
+        target = "" if p.take_profit is None else f", target {price(p.take_profit)}"
+        print(
+            f"  {p.symbol} ({p.strategy}) {p.status}: {messages.num(p.quantity)} "
+            f"a {entry}, stop {stop}{target}"
+        )
+    return EXIT_OK
+
+
+def price(value: Decimal) -> str:
+    """A price with the decimals that matter: 46.323,53 · 2,4512 · 0,00001234."""
+    places = 2 if value >= 100 else 4 if value >= 1 else 8
+    return messages.num(value, places)
+
+
+def print_capital(view: admin.CapitalView, asset: str, *, recent: bool = True) -> None:
+    print(
+        f"Capitale ({view.mode.value}): assegnato {messages.num(view.allocated, 2)} {asset}, "
+        f"PnL realizzato {messages.money(view.realized, asset)}, "
+        f"non investito {messages.num(view.cash, 2)} {asset}"
+    )
+    if not recent:
+        return
+    for row in view.recent:
+        note = f" · {row.note}" if row.note else ""
+        print(
+            f"  {messages.local_time(row.ts)} {row.kind.value} "
+            f"{messages.money(row.amount, asset)} ({row.actor}){note}"
+        )
+
+
+# ====================================================================== plumbing
+
+
+def read_settings(args: argparse.Namespace) -> Settings:
+    try:
+        return load_settings(args.config)
+    except FileNotFoundError:
+        raise StartupRefused(f"file di configurazione non trovato: {args.config}") from None
+    except ValueError as exc:  # includes pydantic's ValidationError
+        raise StartupRefused(f"configurazione non valida ({args.config}): {exc}") from None
+
+
+def parse_number(text: str, name: str) -> Decimal:
+    if not NUMBER.match(text):
+        raise admin.Refused(f"{name}: numero non valido '{text}' (usa il punto per i decimali)")
+    return Decimal(text)
+
+
+def optional_number(text: str | None, name: str) -> Decimal | None:
+    return None if text is None else parse_number(text, name)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ksb", description="Kalarz Signals BOT")
+    parser.add_argument(
+        "--config",
+        default=os.environ.get("KSB_CONFIG") or DEFAULT_CONFIG,
+        help="file YAML delle impostazioni (predefinito: $KSB_CONFIG o config/settings.yaml)",
+    )
+    parser.add_argument(
+        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMANDO")
+
+    db = commands.add_parser("db", help="database").add_subparsers(
+        dest="db_command", required=True, metavar="AZIONE"
+    )
+    db.add_parser("init", help="crea le tabelle (modalità iniziale: paper)").set_defaults(
+        handler=cmd_db_init
+    )
+
+    commands.add_parser("engine", help="avvia l'engine").set_defaults(handler=cmd_engine)
+    commands.add_parser("guardian", help="avvia il guardian").set_defaults(handler=cmd_guardian)
+    commands.add_parser("api", help="avvia l'API dei webhook").set_defaults(handler=cmd_api)
+
+    mode = commands.add_parser("mode", help="cambia modalità (engine fermo, nulla di aperto)")
+    mode.add_argument("target", choices=[m.value for m in Mode])
+    mode.set_defaults(handler=cmd_mode)
+
+    capital = commands.add_parser("capital", help="capitale assegnato al bot").add_subparsers(
+        dest="action", required=True, metavar="AZIONE"
+    )
+    capital.add_parser("show", help="capitale e movimenti").set_defaults(handler=cmd_capital)
+    for name, text in (("deposit", "assegna capitale"), ("withdraw", "toglie capitale")):
+        move = capital.add_parser(name, help=f"{text} al bot (testnet)")
+        move.add_argument("amount", help="importo nella valuta di quotazione, es. 1000 o 250.50")
+        move.add_argument("--note", help="nota per l'audit")
+        move.add_argument("--yes", action="store_true", help="non chiedere conferma")
+        move.set_defaults(handler=cmd_capital)
+
+    sig = commands.add_parser("signal", help="segnali").add_subparsers(
+        dest="signal_command", required=True, metavar="AZIONE"
+    )
+    inject = sig.add_parser(
+        "inject", help="segnale manuale: passa da Validator e Risk Manager come ogni altro"
+    )
+    inject.add_argument("action", choices=[Action.BUY.value, Action.CLOSE.value])
+    inject.add_argument("symbol", help="es. BTC/USDC")
+    inject.add_argument("--strategy", required=True, help="strategia attiva in settings")
+    inject.add_argument("--timeframe", default="1h", choices=[t.value for t in Timeframe])
+    inject.add_argument("--order-type", default="market", choices=[t.value for t in EntryOrderType])
+    inject.add_argument("--price", help="prezzo di riferimento (obbligatorio per buy)")
+    inject.add_argument("--stop", help="stop loss (obbligatorio per buy)")
+    inject.add_argument("--take-profit")
+    inject.add_argument("--trailing", help="trailing stop in percentuale")
+    inject.add_argument("--no-wait", action="store_true", help="non aspettare l'esito")
+    inject.set_defaults(handler=cmd_signal_inject)
+
+    commands.add_parser("status", help="stato del sistema").set_defaults(handler=cmd_status)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        secrets = Secrets.from_env()
+    except ValueError as exc:
+        print(f"Errore nei segreti: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    configure_logging(level=args.log_level, secrets=secrets.secret_values())
+    handler: Callable[[argparse.Namespace, Secrets], int] = args.handler
+    try:
+        return handler(args, secrets)
+    except (StartupRefused, admin.Refused) as exc:
+        log.error("refused", command=args.command, reason=str(exc))
+        print(f"Rifiutato: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ExchangeError as exc:  # the adapter's messages hold no URL, key or signature
+        log.error("exchange_error", command=args.command, error=str(exc))
+        print(f"Errore dell'exchange: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception:
+        # Logged through the redaction filter: a traceback printed by Python would not be.
+        log.exception("command_failed", command=args.command)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())
