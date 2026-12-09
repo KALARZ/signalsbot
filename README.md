@@ -25,7 +25,11 @@ Priorità, in quest'ordine: **sicurezza del capitale > correttezza dell'esecuzio
 
 ## Installazione
 
-Serve Python 3.11 o successivo.
+Serve Python 3.11 o successivo. Su Ubuntu (24.04 ha Python 3.12) installa prima venv e git:
+
+```bash
+sudo apt update && sudo apt install -y python3-venv git
+```
 
 ```bash
 git clone https://github.com/KALARZ/signalsbot.git
