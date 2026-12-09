@@ -273,6 +273,21 @@ def test_the_24h_loss_budget_shrinks_and_then_stops_entries(
         assert decision.code == "budget_daily"
 
 
+@pytest.mark.parametrize(("peak", "approved"), [("11650", True), ("11740", False)])
+def test_flat_within_half_a_trade_of_the_drawdown_floor_no_entry_passes(
+    world: World, peak: str, approved: bool
+) -> None:
+    # The floor is 85% of the peak: 97.50 or 21 below the equity; a trade risks 100.
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high=peak)
+
+    decision = _decide(world, world.store_signal())
+
+    if approved:
+        assert _binding(_row(world, decision)) == "drawdown"
+    else:
+        assert decision.code == "budget_drawdown"
+
+
 def test_exposure_to_one_asset_is_capped_across_strategies(world: World) -> None:
     world.open_position(strategy="other", quantity="0.04")  # about 3 592 USDC of BTC
 

@@ -14,11 +14,13 @@ Priorità, in quest'ordine: **sicurezza del capitale > correttezza dell'esecuzio
 | 1 | Architettura, schema del database, formato del segnale | completata |
 | 2 | Ingestion, Validator, Risk Manager, Execution Engine con adapter Binance testnet, guardian (kill switch) | completata ([prova sul testnet](#prova-sul-testnet): 27 controlli superati) |
 | 3 | [Bot Telegram](#bot-telegram): comandi, conferme, notifiche, report giornaliero | completata |
-| 4 | [Strategie](#strategie), backtest walk-forward, report di performance | in revisione |
+| 4 | [Strategie](#strategie), backtest walk-forward, report di performance | completata |
 | 5 | Docker, setup del VPS, checklist prima del live | da fare |
 
 ## Documenti
 
+- [Guida passo passo](docs/GUIDA.md): cosa fare, in ordine, dall'aggiornamento del VPS all'uso di
+  tutti i giorni, cosa fare se qualcosa va storto, la strada verso il live
 - [Architettura](docs/ARCHITECTURE.md): moduli, processi, flussi, sicurezza, modalità di guasto
 - [Formato del segnale](docs/SIGNAL_SPEC.md): specifica del segnale normalizzato v1
 - [Database](docs/DATABASE.md): tabelle, vincoli e scelte di progetto
@@ -328,7 +330,9 @@ Il bot ti scrive quando:
 - scatta uno stop o un target, o una posizione si chiude;
 - engine, exchange o riconciliazione hanno problemi;
 - una strategia salta gli ingressi di una barra calcolata in ritardo, o va in errore;
-- scatta il kill switch.
+- scatta il kill switch o il blocco per drawdown. Il blocco scatta al −15% dal massimo, o poco
+  prima se il bot non ha posizioni e il margine rimasto è meno di mezzo trade (dettagli in
+  [Architettura](docs/ARCHITECTURE.md), §5.3).
 
 Ogni mattina manda anche il **report giornaliero** (`telegram.daily_report_time`, predefinito 08:00
 ora italiana; `null` per non riceverlo). Più messaggi ravvicinati arrivano come un unico messaggio;

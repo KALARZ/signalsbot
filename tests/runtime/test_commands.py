@@ -360,6 +360,36 @@ def test_the_drawdown_lock_needs_the_double_confirmation(world: World) -> None:
     assert _check(world) == ()  # the peak restarts from here
 
 
+@pytest.mark.parametrize(
+    ("peak", "breaches"),
+    [
+        ("11700", ()),  # floor 9 945: 55 above, more than half the 100 of a trade
+        ("11740", ("drawdown",)),  # floor 9 979: 21 above
+        ("12000", ("drawdown",)),  # beyond the limit
+    ],
+)
+def test_flat_within_half_a_trade_of_the_floor_counts_as_the_drawdown_limit(
+    world: World, peak: str, breaches: tuple[str, ...]
+) -> None:
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high=peak)
+
+    assert _check(world) == breaches
+
+
+def test_resume_from_a_lock_near_the_drawdown_floor_restarts_the_peak(world: World) -> None:
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="11740")  # 21 above
+    with world.db.transaction() as s:
+        system_state(s).locked = True
+    command_id = _queue(world, CommandName.RESUME, {"drawdown": True})
+
+    world.commands.run()
+
+    assert _command(world, command_id).status is CommandStatus.DONE
+    with world.db.transaction() as s:
+        assert not system_state(s).locked
+    assert _check(world) == ()  # 15% of room again, not locked at the next check
+
+
 def test_resume_needs_prices(world: World) -> None:
     world.open_position()
     _halt(world)

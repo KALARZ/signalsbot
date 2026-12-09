@@ -366,7 +366,7 @@ class CommandExecutor:
             windows = {"daily", "weekly"} & set(check.breaches)
             if (state.locked or "drawdown" in check.breaches) and not saw_drawdown:
                 return _refused(
-                    "Il drawdown ha superato il limite: per riprendere serve /resume con la "
+                    "Il blocco per drawdown è scattato: per riprendere serve /resume con la "
                     "doppia conferma. Nessun blocco tolto."
                 )
             if (halted or windows) and not saw_halt:

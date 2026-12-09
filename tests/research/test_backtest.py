@@ -10,6 +10,8 @@ import pytest
 
 from ksb.config.settings import Settings
 from ksb.core.enums import Timeframe
+from ksb.portfolio import equity
+from ksb.research import backtest
 from ksb.research.backtest import Costs, ExecutionPath, Rules, Stream, run_backtest
 from ksb.risk.sizing import unit_loss
 
@@ -222,8 +224,8 @@ def test_a_daily_loss_beyond_the_limit_blocks_entries_for_a_day() -> None:
 
 
 def test_flat_just_above_the_drawdown_floor_counts_as_the_lock() -> None:
-    # A gap takes the account to about -14.9%: above the -15% lock, but with no room
-    # left for any position. Live the bot would refuse every entry until a reset.
+    # A gap takes the account to about -14.9%: above the -15% lock, but with less
+    # room left than half a trade. Live the bot locks there as at the floor.
     low = (8.0, 8.0, 8.0, 8.0)
     rows = [FLAT, FLAT, low] + [low] * 360
     path = _path(BTC=rows)
@@ -241,6 +243,10 @@ def test_flat_just_above_the_drawdown_floor_counts_as_the_lock() -> None:
     assert result.rejected == {"budget_drawdown": 1, "halted": 1}  # bars 175 and 200
     # Resumed with a new peak, as after a manual reset: the entry of bar 350 passes.
     assert (last.entry_time, last.reason) == (T0 + 351 * HOUR, "end")
+
+
+def test_the_backtest_locks_near_the_drawdown_floor_where_the_bot_does() -> None:
+    assert float(equity.STUCK_SHARE) == backtest.STUCK_SHARE
 
 
 def test_equity_values_positions_at_the_bid_net_of_the_selling_fee() -> None:

@@ -328,6 +328,20 @@ def test_a_drawdown_beyond_the_limit_locks_the_bot(world: World) -> None:
     assert "sblocco solo manuale" in alarm
 
 
+def test_flat_within_half_a_trade_of_the_drawdown_floor_the_engine_locks_the_bot(
+    world: World,
+) -> None:
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="11740")  # 21 above
+    service = _started(world)
+
+    _pass(world, service)
+
+    with world.db.transaction() as s:
+        assert system_state(s).locked
+    [alarm] = world.notifications(Priority.CRITICAL)
+    assert "KILL SWITCH (drawdown a meno di mezzo trade dal limite, -14,82%)" in alarm
+
+
 def test_equity_snapshots_every_five_minutes(world: World) -> None:
     service = _started(world)
 

@@ -221,6 +221,7 @@ HALT_KINDS = {
     "daily": "perdita su 24 ore",
     "weekly": "perdita su 7 giorni",
     "drawdown": "drawdown dal massimo",
+    "drawdown_near_floor": "drawdown a meno di mezzo trade dal limite",
 }
 
 

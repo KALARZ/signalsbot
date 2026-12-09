@@ -231,6 +231,50 @@ def test_a_drawdown_locks_the_bot(world: World) -> None:
     assert "sblocco solo manuale" in phone.messages[0]
 
 
+def test_flat_within_half_a_trade_of_the_drawdown_floor_the_bot_locks(world: World) -> None:
+    # Peak 11 740: the floor is 9 979, 21 below the equity, less than half the 100 of a trade.
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="11740")
+    _engine_alive(world)
+    phone = Phone()
+
+    _guardian(world, phone).tick()
+
+    with world.db.transaction() as s:
+        state = system_state(s)
+        assert state.locked
+        assert state.lock_reason == "drawdown 14,82%, a meno di mezzo trade dal limite"
+    [message] = phone.messages
+    assert "KILL SWITCH (drawdown a meno di mezzo trade dal limite, -14,82%)" in message
+    assert "sblocco solo manuale" in message
+
+
+@pytest.mark.parametrize("held", ["filled", "in flight"])
+def test_near_the_drawdown_floor_a_position_held_can_still_recover(world: World, held: str) -> None:
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="11740")
+    if held == "filled":
+        world.open_position()
+    else:
+        world.prepare_entry()  # entry order sent, nothing filled yet
+    _engine_alive(world)
+
+    _guardian(world).tick()
+
+    with world.db.transaction() as s:
+        assert not system_state(s).locked
+
+
+def test_more_than_half_a_trade_above_the_drawdown_floor_the_bot_keeps_trading(
+    world: World,
+) -> None:
+    world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="11650")  # 97.50 above
+    _engine_alive(world)
+
+    _guardian(world).tick()
+
+    with world.db.transaction() as s:
+        assert not system_state(s).locked
+
+
 def test_an_alarm_not_delivered_waits_in_the_outbox(world: World) -> None:
     world.add_snapshot(ago=timedelta(hours=25), equity="10400")
     _engine_alive(world)

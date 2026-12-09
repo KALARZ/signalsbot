@@ -9,6 +9,12 @@ adjusted for deposits and withdrawals in between. Drawdown is measured from a
 high-water mark that moves with deposits and withdrawals, so they never count
 as profit or loss.
 
+The drawdown limit is also crossed when the bot holds no position and has less
+room above its floor than half the risk of a trade: from there it could only
+open ever smaller positions until none passes, a stop nobody would be told
+about. It locks instead, as at the floor, and the backtester simulates the same
+rule (``research.backtest.STUCK_SHARE``).
+
 A manual resume (/resume) restarts from the current equity every limit still
 crossed at that moment, or it would trip again at the next check: it writes a
 snapshot whose ``source`` is ``reset:`` followed by the limits restarted (``d``
@@ -33,11 +39,15 @@ from ksb.core.numbers import derived
 from ksb.db.models import CapitalEvent, EquitySnapshot, Position
 from ksb.db.session import system_state
 from ksb.execution.adapters.base import Quote
+from ksb.observability.messages import num
 
 ZERO = Decimal(0)
 HUNDRED = Decimal(100)
 DAY = timedelta(hours=24)
 WEEK = timedelta(days=7)
+#: With no position held and less room above the drawdown floor than this share of
+#: the risk per trade, the drawdown limit counts as crossed (see the docstring).
+STUCK_SHARE = Decimal("0.5")
 HELD_STATUSES = (
     PositionStatus.OPENING,
     PositionStatus.OPEN,
@@ -73,6 +83,7 @@ class Valuation:
     open_cost_basis: Decimal
     open_risk: Decimal
     marks: tuple[PositionMark, ...]
+    held: int  # positions held, including entries not filled yet
 
     @property
     def equity(self) -> Decimal:
@@ -178,6 +189,7 @@ def value_portfolio(
         open_cost_basis=sum((m.cost_basis for m in marks), ZERO),
         open_risk=sum((m.risk_to_stop for m in marks), ZERO),
         marks=tuple(marks),
+        held=len(held),
     )
 
 
@@ -193,6 +205,7 @@ class LossCheck:
     drawdown_pct: Decimal
     drawdown_floor: Decimal
     breaches: tuple[str, ...]
+    near_floor: bool  # the drawdown limit is crossed by the rule of STUCK_SHARE
 
     @property
     def budgets(self) -> dict[str, Decimal]:
@@ -296,12 +309,18 @@ def check_losses(
     hwm = high_water_mark(session, mode, now, equity)
     drawdown = ZERO if hwm <= 0 else derived((hwm - equity) * HUNDRED / hwm)
     floor = hwm * (1 - limits.max_drawdown_pct / HUNDRED)
+    trade_risk = equity * limits.risk_per_trade_pct / HUNDRED
+    near_floor = (
+        drawdown < limits.max_drawdown_pct
+        and valuation.held == 0
+        and equity - floor < trade_risk * STUCK_SHARE
+    )
     breaches: list[str] = []
     if limit_24h > 0 and loss_24h >= limit_24h:
         breaches.append("daily")
     if limit_7d > 0 and loss_7d >= limit_7d:
         breaches.append("weekly")
-    if drawdown >= limits.max_drawdown_pct:
+    if drawdown >= limits.max_drawdown_pct or near_floor:
         breaches.append("drawdown")
     return LossCheck(
         equity=equity,
@@ -314,6 +333,7 @@ def check_losses(
         drawdown_pct=drawdown,
         drawdown_floor=floor,
         breaches=tuple(breaches),
+        near_floor=near_floor,
     )
 
 
@@ -376,7 +396,7 @@ def write_reset(
 
 @dataclass(frozen=True, slots=True)
 class AppliedHalt:
-    kind: str  # "daily" | "weekly" | "drawdown"
+    kind: str  # "daily" | "weekly" | "drawdown" | "drawdown_near_floor"
     loss_pct: Decimal
     until: datetime | None
 
@@ -394,9 +414,12 @@ def apply_breaches(
     if "drawdown" in check.breaches and not state.locked:
         state.locked = True
         state.locked_at = now
-        state.lock_reason = f"drawdown {check.drawdown_pct}%"
+        state.lock_reason = f"drawdown {num(check.drawdown_pct, 2)}%"
+        if check.near_floor:
+            state.lock_reason += ", a meno di mezzo trade dal limite"
         state.updated_by = actor
-        applied.append(AppliedHalt("drawdown", check.drawdown_pct, None))
+        kind = "drawdown_near_floor" if check.near_floor else "drawdown"
+        applied.append(AppliedHalt(kind, check.drawdown_pct, None))
     halted = state.halted_until is not None and now < state.halted_until
     if "weekly" in check.breaches and not (halted and state.halt_reason == "weekly"):
         state.halted_until = max(now + WEEK, state.halted_until or now)

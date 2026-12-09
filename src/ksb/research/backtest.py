@@ -21,12 +21,11 @@ The simulation follows what the live bot does, step by step, on hourly bars:
 - the loss limits (``brakes``) work as in the guardian: 24 hours and 7 days
   block entries for 24 hours and 7 days, and their budgets shrink the sizes as
   the Risk Manager does. The drawdown lock waits for a manual reset, simulated
-  as a pause of ``drawdown_pause_days`` that restarts the peak. Flat and just
-  above the drawdown floor, the budget leaves no room for any position: live the
-  bot then refuses every entry, without a formal lock, until the peak is reset;
-  this "stuck" state is simulated, and counted, as the lock. Without ``brakes``
-  (the analysis of one strategy alone) only the limits of risk per trade, open
-  risk, positions, exposure and cash apply.
+  as a pause of ``drawdown_pause_days`` that restarts the peak. Flat and with
+  less room above the drawdown floor than half a trade, the bot locks as at the
+  floor (``ksb.portfolio.equity``): simulated the same way, counted apart as
+  "stuck". Without ``brakes`` (the analysis of one strategy alone) only the
+  limits of risk per trade, open risk, positions, exposure and cash apply.
 
 Prices, quantities and cash are floats here; the size is computed by the same
 decimal function the Risk Manager uses.
@@ -54,7 +53,8 @@ DAY_SECONDS = 86_400
 WEEK_SECONDS = 7 * DAY_SECONDS
 DRAWDOWN_PAUSE_DAYS = 7
 #: No position and less room above the drawdown floor than this share of the risk
-#: per trade: no entry can pass any more (see the module's docstring).
+#: per trade: the bot locks as at the floor. The same as ``ksb.portfolio.equity.
+#: STUCK_SHARE`` (a test checks it), not imported: research needs no database layer.
 STUCK_SHARE = 0.5
 #: Exchange rules for research: a fine grid, so that sizes are not distorted by old prices.
 RESEARCH_STEP = Decimal("1e-8")

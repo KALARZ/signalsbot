@@ -560,17 +560,15 @@ Due conseguenze pratiche:
    un nuovo picco. Con trend + breakout sui timeframe vicini, 13 ripartenze hanno portato
    il drawdown complessivo al 61%. Dal vivo lo sblocco è a mano: dopo un blocco, prima di
    `/resume`, conviene capire cosa è successo.
-6. **Vicino al limite di drawdown il bot non si blocca: rimpicciolisce.**
+6. **Vicino al limite di drawdown il bot si blocca un po' prima del −15%.**
    - Il rischio di ogni trade è limitato dal margine rimasto sopra il −15%. Con poco
-     margine il bot continua a operare con trade sempre più piccoli, finché scendono sotto
-     il minimo dell'exchange e ogni segnale viene rifiutato.
-   - In quella situazione arrivano le notifiche dei rifiuti, ma non scatta il blocco
-     formale né l'avviso critico che chiede una decisione.
-   - Nelle simulazioni la tratto come un blocco ("fermo appena sopra il limite di
-     drawdown").
-   - **Propongo** di farlo anche dal vivo: quando il margine rimasto è meno di metà del
-     rischio di un trade, blocco formale con avviso e sblocco manuale. Non l'ho
-     implementato: tocca il Risk Manager e la guardia, aspetto il tuo ok.
+     margine il bot potrebbe solo aprire trade sempre più piccoli, finché nessuno passa:
+     resterebbe fermo senza dirlo.
+   - Per questo, quando il bot non ha posizioni e il margine è meno di metà del rischio di
+     un trade, scatta il blocco per drawdown, con avviso critico e sblocco manuale come al
+     −15%. Con una posizione aperta non scatta: può ancora riportare margine.
+   - Le simulazioni applicano la stessa regola e la contano a parte ("blocco a meno di
+     mezzo trade dal limite di drawdown").
 7. **Il capitale lavora poco.** Con l'1% di rischio per trade e stop larghi, rotation
    impegna in media il 7,6% dell'equity, e il resto resta in USDC. Rendimento e drawdown
    crescono all'incirca insieme al rischio per trade. Il rischio per trade è una tua

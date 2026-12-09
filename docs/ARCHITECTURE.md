@@ -40,7 +40,7 @@ Ne derivano sette regole che valgono per tutto il sistema:
 | Simboli | paniere fisso di 8 coin: BTC, ETH, SOL, XRP, NEAR, BNB, LINK, DOGE (scelto in Fase 4) |
 | Rischio per trade | 1% (0,5% nel primo periodo live, se vuoi) |
 | Kill switch | perdita del 3% su 24 ore o del 6% su 7 giorni |
-| Blocco totale | −15% dal massimo dell'equity, ripartenza solo manuale |
+| Blocco totale | −15% dal massimo dell'equity, o a meno di mezzo trade da lì senza posizioni aperte; ripartenza solo manuale |
 | Rischio aperto totale | massimo 3% |
 | Reazione del kill switch | (A) blocca i nuovi ingressi e cancella quelli pendenti; le posizioni restano protette dai loro stop |
 | Hosting | VPS in UE; dopo un riavvio il bot resta fermo finché non lo sblocchi con la passphrase |
@@ -273,6 +273,13 @@ prima (stesso criterio su 7 giorni). Depositi e prelievi non contano come profit
 blocco da 24 ore scade da solo 24 ore dopo l'attivazione, quello settimanale dopo 7 giorni, e con
 /resume (che chiede conferma) puoi riprendere prima. Il blocco per drawdown (−15% dal massimo
 dell'equity) si toglie solo a mano, con doppia conferma.
+
+Il blocco per drawdown scatta anche un po' prima: quando il bot non ha posizioni e il margine sopra
+il limite è meno di mezzo trade (meno dello 0,5% dell'equity, con il rischio per trade all'1%). Da
+lì potrebbe aprire solo trade sempre più piccoli, finché nessuno passa più: resterebbe fermo senza
+dirlo. Con una posizione aperta non scatta, perché la posizione può ancora riportare margine. Il
+Risk Manager scarta già da subito gli ingressi in quella situazione, e le simulazioni applicano la
+stessa regola.
 
 Quando /resume toglie un blocco, ogni limite ancora superato riparte dall'equity del momento:
 altrimenti il controllo successivo lo farebbe scattare di nuovo. Il nuovo punto di partenza è uno
@@ -541,7 +548,8 @@ nell'engine.
   partire, e un test lo controlla. Lo stesso vale per bot e API.
 - Ogni 30 secondi controlla gli heartbeat dell'engine e del bot Telegram e calcola l'equity per
   conto suo, separatamente dall'engine: posizioni dal database, prezzi letti direttamente
-  dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo).
+  dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo o mezzo
+  trade da lì senza posizioni, §5.3).
 - **Se un limite viene superato** scrive nel database lo stato di blocco (`halted`, o `locked` per il
   drawdown), cancella direttamente sull'exchange ogni ordine d'ingresso `KSB-…-E-…` ancora aperto e
   manda un allarme critico. Le posizioni restano aperte con i loro stop (scelta A).
@@ -803,6 +811,7 @@ Scelte fatte durante le Fasi 2, 3 e 4, già riportate nelle sezioni indicate:
 | 31 | Cartella `backtest/` | `research/`: storico, backtest, walk-forward e report; gli indicatori stanno in `strategies/` | §9 |
 | 32 | Backtest con vectorbt o backtrader, indicatori con pandas-ta o TA-Lib (stack della specifica) | backtester e indicatori propri, su pandas e numpy | §5.5 |
 | 33 | Duplicati per contenuto: per tutti i segnali | non per i `close` interni, ritentati alla barra dopo se una chiusura non riesce | §5.2 |
+| 34 | Blocco per drawdown solo a −15% | anche senza posizioni a meno di mezzo trade dal limite, con lo stesso sblocco manuale | §5.3 |
 
 Aggiunte non previste nella versione 0.1, fatte perché servono a far girare e collaudare la Fase 2
 senza Telegram:
@@ -827,7 +836,3 @@ Limiti noti, da rivedere nelle fasi indicate:
   andrà indicato il suo indirizzo, altrimenti l'allowlist di TradingView rifiuterebbe tutto.
 - Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso si collauda con un file
   di configurazione in USDT.
-- Vicino al limite di drawdown il bot non si blocca: rimpicciolisce i trade finché scendono sotto il
-  minimo dell'exchange e ogni segnale viene scartato, senza blocco formale né allarme critico. La
-  proposta di un blocco formale è in [STRATEGIES.md](STRATEGIES.md) ("Limiti e rischi", punto 6),
-  in attesa di decisione.

@@ -59,7 +59,7 @@ HALT_TEXT = {
     "daily": "limite di perdita a 24 ore",
     "weekly": "limite di perdita a 7 giorni",
     "drawdown": "blocco per drawdown",
-    "stuck": "fermo appena sopra il limite di drawdown",
+    "stuck": "blocco a meno di mezzo trade dal limite di drawdown",
 }
 
 
@@ -675,8 +675,8 @@ def _combinations_section(study: Study) -> list[str]:
             ),
         ),
         "",
-        "Sblocchi manuali: blocchi per drawdown più soste appena sopra il limite, ognuno "
-        "ripreso dopo 7 giorni con un nuovo picco come dopo un /resume.",
+        "Sblocchi manuali: blocchi per drawdown, al limite o a meno di mezzo trade da esso, "
+        "ognuno ripreso dopo 7 giorni con un nuovo picco come dopo un /resume.",
         "",
     ]
 

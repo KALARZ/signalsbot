@@ -271,6 +271,10 @@ class RiskManager:
         }
         binding = min(budgets, key=lambda name: budgets[name])
         trace.inputs["budgets"] = budgets
+        if "drawdown" in losses.breaches:
+            # Beyond the limit, or with no position and less than half a trade above the
+            # floor: the engine and the guardian lock the bot at their next check.
+            raise trace.fail("risk_budget", "budget_drawdown", BUDGET_TEXT["drawdown"])
         if budgets[binding] <= 0:
             raise trace.fail("risk_budget", f"budget_{binding}", BUDGET_TEXT[binding])
         trace.passed("risk_budget", binding)
