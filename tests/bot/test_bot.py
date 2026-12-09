@@ -29,6 +29,7 @@ from ksb.db.models import Command
 from ksb.db.session import system_state
 from ksb.risk.limits import current_limits
 from ksb.telegram_bot import texts
+from ksb.telegram_bot.backtests import Outcome
 from ksb.validation.strategies import strategy_enabled
 from tests.support.factories import BTC, ETH
 from tests.support.fake_telegram import OTHER_USER, STRANGER, USER, Harness
@@ -647,10 +648,68 @@ def test_mode_is_refused_while_something_is_open(world: World) -> None:
     run(world, scenario)
 
 
-def test_backtest_comes_with_phase_4(world: World) -> None:
+# ====================================================================== backtest
+
+
+def test_a_backtest_answers_with_the_report_and_the_chart(world: World) -> None:
     async def scenario(h: Harness) -> None:
-        assert await h.send("/backtest trend BTC 1h 30d") == [
-            "Il backtest arriva con la Fase 4 (strategie e report)."
-        ]
+        h.backtests.seconds = 90  # minutes of CPU in its own process: the bot answers meanwhile
+        args = ["trend", "BTC", "4h", "6m"]
+        assert await h.send("/backtest trend BTC 4h 6m") == [texts.backtest_started(args)]
+        [status] = await h.send("/status")
+        assert status.startswith("PAPER · stato")  # answered while the backtest runs
+        assert await h.advance(90) == ["Backtest trend [4h]\nROI +12,3%"]
+        assert h.backtests.calls == [args]
+        assert h.telegram.photos == [(texts.backtest_caption(args), b"PNG")]
+
+    run(world, scenario)
+
+
+def test_one_backtest_at_a_time(world: World) -> None:
+    async def scenario(h: Harness) -> None:
+        h.backtests.seconds = 60
+        await h.send("/backtest rotation tutti 1d 2y")
+        assert await h.send("/backtest trend BTC 4h 6m") == [texts.backtest_busy()]
+        await h.advance(60)
+        [started] = await h.send("/backtest trend BTC 4h 6m")
+        assert started.startswith("⏳ Backtest trend BTC 4h 6m")
+        await h.advance(60)
+        assert len(h.backtests.calls) == 2
+
+    run(world, scenario)
+
+
+def test_a_backtest_needs_four_plain_arguments(world: World) -> None:
+    async def scenario(h: Harness) -> None:
+        for text in (
+            "/backtest",
+            "/backtest trend BTC 4h",
+            "/backtest trend BTC 4h 6m extra",
+            "/backtest trend BTC;ls 4h 6m",
+            "/backtest ../trend BTC 4h 6m",
+            "/backtest trend BTC 4h --update",
+        ):
+            assert await h.send(text) == [texts.backtest_usage()], text
+        assert h.backtests.calls == []
+
+    run(world, scenario)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "answer"),
+    [
+        (
+            Outcome(ok=False, refused="periodo troppo corto: almeno 7 giorni"),
+            "Backtest non eseguito: periodo troppo corto: almeno 7 giorni",
+        ),
+        (Outcome(ok=False), texts.backtest_failed()),
+        (Outcome(ok=False, timed_out=True), texts.backtest_timeout(10)),
+    ],
+)
+def test_a_backtest_without_a_report_says_why(world: World, outcome: Outcome, answer: str) -> None:
+    async def scenario(h: Harness) -> None:
+        h.backtests.outcome = outcome
+        assert (await h.send("/backtest trend BTC 4h 3d"))[1:] == [answer]
+        assert h.telegram.photos == []
 
     run(world, scenario)

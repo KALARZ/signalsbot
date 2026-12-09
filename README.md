@@ -13,8 +13,8 @@ Priorità, in quest'ordine: **sicurezza del capitale > correttezza dell'esecuzio
 |---|---|---|
 | 1 | Architettura, schema del database, formato del segnale | completata |
 | 2 | Ingestion, Validator, Risk Manager, Execution Engine con adapter Binance testnet, guardian (kill switch) | completata ([prova sul testnet](#prova-sul-testnet): 27 controlli superati) |
-| 3 | [Bot Telegram](#bot-telegram): comandi, conferme, notifiche, report giornaliero | in revisione |
-| 4 | Strategie, backtest walk-forward, report di performance | da fare |
+| 3 | [Bot Telegram](#bot-telegram): comandi, conferme, notifiche, report giornaliero | completata |
+| 4 | [Strategie](#strategie), backtest walk-forward, report di performance | in revisione |
 | 5 | Docker, setup del VPS, checklist prima del live | da fare |
 
 ## Documenti
@@ -22,6 +22,8 @@ Priorità, in quest'ordine: **sicurezza del capitale > correttezza dell'esecuzio
 - [Architettura](docs/ARCHITECTURE.md): moduli, processi, flussi, sicurezza, modalità di guasto
 - [Formato del segnale](docs/SIGNAL_SPEC.md): specifica del segnale normalizzato v1
 - [Database](docs/DATABASE.md): tabelle, vincoli e scelte di progetto
+- [Strategie](docs/STRATEGIES.md): logica delle cinque strategie, analisi walk-forward, classifica,
+  correlazione e portafoglio
 
 ## Installazione
 
@@ -40,6 +42,10 @@ pip install -e .
 ```
 
 Su Windows (PowerShell) l'ambiente si attiva con `.venv\Scripts\Activate.ps1`.
+
+Dopo ogni aggiornamento del codice (`git pull` o cambio di branch) ripeti `pip install -e .`: una
+nuova versione può aggiungere dipendenze (la Fase 4 ha aggiunto numpy, pandas, pyarrow e
+matplotlib).
 
 ### Configurazione
 
@@ -110,7 +116,7 @@ qualcosa: configurazione, comando o stato).
 | Comando | Cosa fa |
 |---|---|
 | `ksb db init` | crea le tabelle; la modalità parte da paper |
-| `ksb engine` | avvia l'engine: segnali, ordini, protezioni, riconciliazione |
+| `ksb engine` | avvia l'engine: strategie, segnali, ordini, protezioni, riconciliazione |
 | `ksb guardian` | avvia il guardian: kill switch e watchdog |
 | `ksb api` | avvia i webhook; parte solo con `api.enabled: true` |
 | `ksb telegram` | avvia il bot Telegram (vedi [Bot Telegram](#bot-telegram)) |
@@ -120,6 +126,9 @@ qualcosa: configurazione, comando o stato).
 | `ksb capital deposit N` / `ksb capital withdraw N` | in testnet: assegna o toglie capitale al bot, mai oltre il saldo libero del conto; chiede conferma (`--yes` per saltarla) |
 | `ksb signal inject buy SIMBOLO --strategy NOME --price P --stop S` | segnale manuale: passa da Validator e Risk Manager come tutti gli altri e aspetta l'esito |
 | `ksb signal inject close SIMBOLO --strategy NOME` | chiude la posizione di quella strategia su quel simbolo |
+| `ksb data download` | scarica o aggiorna le candele storiche (dati pubblici di Binance, senza chiavi): la prima volta qualche minuto, poi solo le barre nuove |
+| `ksb backtest STRATEGIA SIMBOLO TIMEFRAME PERIODO` | backtest di una strategia con i parametri attuali, es. `ksb backtest rotation tutti 1d 2y` (vedi [Ricerca e backtest](#ricerca-e-backtest)) |
+| `ksb walkforward` | analisi walk-forward delle strategie, con report e grafici (vedi [Ricerca e backtest](#ricerca-e-backtest)) |
 
 Engine, guardian, api e telegram girano finché non li fermi con Ctrl-C (o SIGTERM), ognuno nel suo
 terminale. Seguono da soli la modalità salvata nel database: dopo un `ksb mode` il guardian si
@@ -154,10 +163,102 @@ ksb signal inject close BTC/USDC --strategy manual
 Engine e guardian vanno in due terminali separati. Nel comando `buy`, `PREZZO` è quello di mercato
 del momento (con il punto per i decimali) e `STOP` sta tra lo 0,3% e il 20% più in basso: un prezzo
 lontano dal mercato viene scartato dal Validator. In paper il capitale compare al primo avvio
-dell'engine, preso da `paper.initial_balance`.
+dell'engine, preso da `paper.initial_balance`. Con le impostazioni di esempio l'engine fa girare
+anche la strategia `rotation` (vedi [Strategie](#strategie)).
 
 Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso usa un file di
 configurazione con `quote_asset: USDT` e simboli in USDT.
+
+## Strategie
+
+Cinque strategie, una classe ciascuna in `src/ksb/strategies/`, con i parametri nella sezione
+`strategies` di `config/settings.yaml`. Logica, regimi in cui funzionano e in cui falliscono,
+risultati in-sample e out-of-sample, classifica e portafoglio: [docs/STRATEGIES.md](docs/STRATEGIES.md).
+
+| Nome | Tipo | Timeframe | Esito out-of-sample | Nel file di esempio |
+|---|---|---|---|---|
+| `rotation` | rotazione per forza relativa con filtro su BTC (proposta mia) | 1d | buona, prima in classifica | **accesa** |
+| `trend` | trend following, incrocio di EMA con filtro ADX | 4h | buona | spenta |
+| `breakout` | canale di Donchian con conferma sui volumi | 1d | buona | spenta |
+| `momentum` | momentum multi-timeframe | 4h | buona sulla carta, ma fragile | spenta |
+| `reversion` | mean reversion, Bollinger Bands + RSI | 4h | scartata: perde | spenta |
+
+La raccomandazione è di partire con la sola `rotation`, in paper trading, per qualche mese.
+
+### Come girano
+
+- Le strategie accese girano dentro l'engine, senza processi in più. Alla chiusura di ogni barra
+  del loro timeframe (in UTC, più 15 secondi perché la candela sia definitiva) l'engine scarica le
+  candele chiuse e calcola i segnali, con lo stesso codice del backtest. La `rotation` calcola una
+  volta al giorno, alle 00:00 UTC (le 01:00 in Italia, le 02:00 con l'ora legale).
+- In paper le candele sono quelle vere di Binance (dati pubblici). Sul testnet sono quelle del
+  testnet, con prezzi e volumi poco realistici: lì le strategie servono a collaudare il flusso, non a
+  giudicare i segnali.
+- I segnali hanno sorgente `internal` e passano da Validator e Risk Manager come tutti gli altri:
+  pausa, kill switch e limiti di rischio valgono anche per loro.
+- **Ingressi solo su barre fresche.** Se il calcolo arriva tardi (exchange lento, engine fermo o
+  occupato) oltre `sources.internal.max_age_seconds` dalla chiusura della barra, meno 30 secondi di
+  margine, l'ingresso non parte e ricevi un avviso: comprare su un segnale vecchio vuol dire
+  comprare a un altro prezzo.
+- **Uscite sempre.** Le uscite si calcolano anche in ritardo e anche con la strategia spenta. Dopo
+  un riavvio l'engine guarda le ultime 10 barre chiuse dopo l'ingresso, così un segnale d'uscita
+  arrivato mentre era fermo non va perso; una chiusura non riuscita si ritenta alla barra dopo.
+- **Accendere e spegnere**: con `enabled` nel file (vale al riavvio dell'engine) o con
+  `/strategies` da Telegram (vale subito). Spegnere ferma solo i nuovi ingressi: le posizioni aperte
+  restano protette dal loro stop e la strategia continua a gestirne l'uscita. Per questo una
+  strategia con posizioni aperte va spenta, non tolta dal file: tolta, le sue posizioni restano
+  protette dallo stop, ma nessuno ne calcola più l'uscita (si chiudono con `/close`). Lo stesso
+  vale per un simbolo tolto dal paniere mentre c'è una posizione aperta.
+- Un errore interno di una strategia non ferma le altre né l'engine: ricevi un allarme e il calcolo
+  si ripete dopo 15 secondi.
+- Ogni strategia usa tutto il paniere (`symbols`), salvo una lista `symbols` sua. Una strategia con
+  parametri sbagliati, o accesa con la sorgente `internal` spenta, blocca l'avvio dell'engine con il
+  motivo.
+
+### Ricerca e backtest
+
+Comandi da terminale senza database né chiavi: usano i dati pubblici di Binance e girano anche sul
+tuo PC. Le candele vanno in `data/candles`, report e grafici in `reports/`.
+
+1. Scarica lo storico, una volta (qualche minuto; le volte successive solo le barre nuove):
+
+   ```bash
+   ksb data download
+   ```
+
+   Per l'analisi si usano le stesse monete quotate in USDT (`research.history_quote`): le coppie in
+   USDC hanno uno storico continuo solo dal 2023-2024. Il confronto tra le due serie è in
+   docs/STRATEGIES.md.
+
+2. Backtest di una strategia con i parametri attuali del file, sull'ultimo periodo:
+
+   ```bash
+   ksb backtest rotation tutti 1d 2y
+   ```
+
+   Gli argomenti: il nome della strategia (anche spenta); il simbolo (`BTC`, `BTC/USDC` o `tutti`
+   per tutto il paniere); il timeframe; il periodo (`30d`, `12w`, `6m`, `2y`, da 7 giorni a 10
+   anni). Stampa il report (ROI, CAGR, Sharpe, Sortino, Calmar, drawdown massimo, profit factor,
+   win rate, trade, esposizione media, segnali non eseguiti) e salva il grafico dell'equity.
+   `--update` aggiorna prima le candele, `--chart FILE` sceglie dove salvare il grafico. Simula
+   costi, limiti di rischio e di perdita del bot su un conto di `paper.initial_balance`. Non è una
+   prova out-of-sample, perché i parametri attuali sono stati scelti su quei dati: serve a vedere
+   cosa fa una strategia, non a stimarne il rendimento futuro.
+
+3. Analisi walk-forward completa, da rifare ogni sei mesi (la prossima: giugno 2027):
+
+   ```bash
+   nice ksb walkforward
+   ```
+
+   Richiede circa 600 MB di RAM e qualche minuto; `nice` la tiene a bassa priorità se gira sul VPS
+   accanto al bot (su Windows si lancia senza `nice`). Scrive in `reports/walkforward-DATA-ORA/` il report (`report.md`) con i grafici:
+   risultati in-sample e out-of-sample, classifica, correlazione, portafoglio e i "Parametri per
+   l'uso dal vivo". Questi vanno copiati in `config/settings.yaml`, poi si riavvia l'engine.
+   `--strategy NOME` limita l'analisi a una strategia.
+
+Prima di attivare una strategia dal vivo: qualche mese in paper, confrontando ogni mese i suoi trade
+con `ksb backtest` sullo stesso periodo. Se divergono, ci si ferma e si cerca il motivo.
 
 ## Bot Telegram
 
@@ -198,7 +299,7 @@ non ricevono risposta e finiscono nei log (al massimo una riga al minuto per mit
 | `/close SIMBOLO` | vende a mercato le posizioni su quel simbolo (`BTC`, `btc`, `BTC/USDC`) | sì |
 | `/closeall` | vende a mercato tutte le posizioni; non mette in pausa | sì |
 | `/mode paper\|testnet` | cambia modalità, se non c'è nulla di aperto; live rifiutato fino alla Fase 5 | no |
-| `/backtest` | arriva con la Fase 4 | |
+| `/backtest STRATEGIA SIMBOLO TIMEFRAME PERIODO` | backtest con i parametri attuali (es. `/backtest rotation tutti 1d 2y`): report e grafico dell'equity | no |
 
 - **Conferme**: due pulsanti sotto la domanda, validi 60 secondi e solo per chi ha dato il comando.
   Un secondo tocco non fa nulla.
@@ -212,6 +313,11 @@ non ricevono risposta e finiscono nei log (al massimo una riga al minuto per mit
 - **`/resume`**: quando toglie il kill switch o il blocco per drawdown, i limiti di perdita ancora
   superati ripartono dall'equity del momento, altrimenti scatterebbero di nuovo al controllo
   successivo.
+- **`/backtest`**: è lo stesso `ksb backtest` (vedi [Ricerca e backtest](#ricerca-e-backtest)),
+  lanciato dal bot in un processo a parte, a bassa priorità e senza le variabili d'ambiente del bot
+  (niente token né chiavi). Aggiorna prima le candele: fai `ksb data download` una volta, altrimenti
+  il primo backtest scarica tutto lo storico. Uno alla volta, al massimo 10 minuti; nel frattempo
+  gli altri comandi rispondono normalmente.
 
 ### Notifiche
 
@@ -221,6 +327,7 @@ Il bot ti scrive quando:
 - un ordine viene eseguito, o rifiutato;
 - scatta uno stop o un target, o una posizione si chiude;
 - engine, exchange o riconciliazione hanno problemi;
+- una strategia salta gli ingressi di una barra calcolata in ritardo, o va in errore;
 - scatta il kill switch.
 
 Ogni mattina manda anche il **report giornaliero** (`telegram.daily_report_time`, predefinito 08:00

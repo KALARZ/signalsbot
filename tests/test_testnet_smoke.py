@@ -7,6 +7,7 @@ from pathlib import Path
 
 from scripts import testnet_smoke as smoke
 
+from ksb.config.settings import load_settings
 from ksb.core.enums import OrderType
 from ksb.execution.adapters.base import (
     ExchangeUnavailable,
@@ -22,6 +23,7 @@ from tests.support.clock import FakeClock
 D = Decimal
 SYMBOL = "BTC/USDT"
 EXAMPLE_SETTINGS = Path(__file__).resolve().parents[1] / "config" / "settings.example.yaml"
+BASKET = load_settings(EXAMPLE_SETTINGS).symbols
 CHECKS = [
     "regole del simbolo",
     "prezzo",
@@ -151,15 +153,17 @@ def test_the_basket_check_names_the_missing_pairs_and_their_usdt_alternatives() 
 
     smoke.check_basket(exchange, str(EXAMPLE_SETTINGS), report)
 
+    missing = [s for s in BASKET if s not in ("BTC/USDC", "ETH/USDC")]
+    assert "SOL/USDC" in missing and len(missing) == len(BASKET) - 2
     assert report.failures == [f"paniere di {EXAMPLE_SETTINGS} quotato sul testnet"]
-    assert "mancano: SOL/USDC, BNB/USDC, XRP/USDC" in lines[0]
+    assert f"mancano: {', '.join(missing)}" in lines[0]
     assert lines[1].strip() == "in USDT esistono: SOL/USDT"
 
 
 def test_the_basket_check_passes_when_every_pair_is_listed() -> None:
     exchange = _exchange()
-    for base in ("BTC", "ETH", "SOL", "BNB", "XRP"):
-        exchange.add_symbol(factories.rules(f"{base}/USDC"), bid=D("99"), ask=D("100"))
+    for symbol in BASKET:
+        exchange.add_symbol(factories.rules(symbol), bid=D("99"), ask=D("100"))
     lines: list[str] = []
     report = smoke.Report(lines.append)
 

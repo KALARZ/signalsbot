@@ -36,7 +36,8 @@ HELP = """Comandi
 /close SIMBOLO: chiude le posizioni su un simbolo (es. /close BTC)
 /closeall: chiude tutte le posizioni
 /mode paper|testnet|live: cambia modalità
-/backtest: disponibile dalla Fase 4
+/backtest STRATEGIA SIMBOLO TIMEFRAME PERIODO: backtest con i parametri attuali \
+(es. /backtest rotation tutti 1d 2y)
 
 Le uscite sono sempre consentite, anche in pausa o con il kill switch."""
 
@@ -100,8 +101,41 @@ def database_down() -> str:
     return "⚠️ Database non raggiungibile: comando non eseguito. Riprova tra poco."
 
 
-def backtest() -> str:
-    return "Il backtest arriva con la Fase 4 (strategie e report)."
+def backtest_usage() -> str:
+    return usage(
+        "/backtest STRATEGIA SIMBOLO TIMEFRAME PERIODO, es. /backtest rotation tutti 1d 2y "
+        "oppure /backtest trend BTC 4h 6m. Periodo: 30d, 12w, 6m, 2y."
+    )
+
+
+def backtest_started(args: list[str]) -> str:
+    return (
+        f"⏳ Backtest {' '.join(args)}: aggiorno le candele e simulo, può volerci qualche "
+        "minuto. Gli altri comandi restano disponibili."
+    )
+
+
+def backtest_busy() -> str:
+    return "⏳ C'è già un backtest in corso: aspetta il suo risultato."
+
+
+def backtest_caption(args: list[str]) -> str:
+    return f"Equity e drawdown · {' '.join(args)}"
+
+
+def backtest_refused(reason: str) -> str:
+    return f"Backtest non eseguito: {reason}"
+
+
+def backtest_failed() -> str:
+    return "⚠️ Backtest non riuscito per un errore interno: dettagli nei log."
+
+
+def backtest_timeout(minutes: int) -> str:
+    return (
+        f"⏱ Backtest interrotto dopo {minutes} minuti. Se lo storico delle candele non è "
+        "mai stato scaricato, sul server lancia prima: ksb data download"
+    )
 
 
 def unknown_command() -> str:

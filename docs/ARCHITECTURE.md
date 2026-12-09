@@ -1,9 +1,10 @@
 # Architettura
 
-Versione 0.2, 6 dicembre 2026: aggiornata alla fine della Fase 2. La versione 0.1 è stata approvata
+Versione 0.3, 9 dicembre 2026: aggiornata alla fine della Fase 4. La versione 0.1 è stata approvata
 il 3 dicembre; le differenze rispetto a quella sono elencate in §13.
 
-Documenti collegati: [formato del segnale](SIGNAL_SPEC.md), [database](DATABASE.md).
+Documenti collegati: [formato del segnale](SIGNAL_SPEC.md), [database](DATABASE.md),
+[strategie](STRATEGIES.md).
 
 ## 1. Priorità e principi
 
@@ -36,7 +37,7 @@ Ne derivano sette regole che valgono per tutto il sistema:
 | Conto Binance | non dedicato al bot (regole in §12) |
 | Commissioni | pagate nell'asset ricevuto, senza sconto BNB |
 | Timeframe | 1h, 4h, 1d |
-| Simboli | paniere fisso di 5–8 coin liquide, scelto in Fase 4 |
+| Simboli | paniere fisso di 8 coin: BTC, ETH, SOL, XRP, NEAR, BNB, LINK, DOGE (scelto in Fase 4) |
 | Rischio per trade | 1% (0,5% nel primo periodo live, se vuoi) |
 | Kill switch | perdita del 3% su 24 ore o del 6% su 7 giorni |
 | Blocco totale | −15% dal massimo dell'equity, ripartenza solo manuale |
@@ -66,7 +67,7 @@ flowchart LR
     end
     GD["guardian<br/>kill switch e watchdog"]
     TG["telegram<br/>bot e notifiche"]
-    WK["worker<br/>backtest"]
+    BT["backtest<br/>processo figlio del bot"]
     DB[("PostgreSQL")]
   end
 
@@ -76,6 +77,7 @@ flowchart LR
   TV --> API
   PR --> API
   API -->|"salva il segnale"| DB
+  BX -->|"candele chiuse"| SE
   SE -->|"salva il segnale"| DB
   DB -->|"coda dei segnali"| VAL
   VAL --> RM --> EX
@@ -88,12 +90,14 @@ flowchart LR
   TG <-->|"comandi e notifiche"| DB
   ME <--> TG
   GD -.->|"allarmi diretti"| ME
-  WK <--> DB
+  TG -->|"/backtest"| BT
+  BX -->|"candele pubbliche"| BT
 ```
 
 Tutti i processi usano lo stesso pacchetto Python (`ksb`) e la stessa immagine Docker, con
 entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` e `ksb telegram`. Lo stesso comando
-`ksb` offre anche le operazioni da terminale (modalità, capitale, stato: vedi il README).
+`ksb` offre anche le operazioni da terminale (modalità, capitale, stato, dati storici, backtest:
+vedi il README).
 
 | Processo | Contiene | Perché è separato |
 |---|---|---|
@@ -101,7 +105,7 @@ entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` e `ksb telegram`. Lo
 | `guardian` | kill switch, watchdog, controllo dei limiti di perdita | Deve funzionare anche se l'engine è bloccato o in errore |
 | `telegram` | bot (polling), conferme, invio delle notifiche, report giornaliero | Il pannello di controllo non deve dipendere dall'engine; non ha le chiavi dell'exchange |
 | `api` | webhook FastAPI per TradingView e provider | È l'unico processo raggiungibile da Internet: **spento di default** |
-| `worker` | backtest lanciati con /backtest | Calcolo pesante, isolato e a bassa priorità |
+| backtest | un backtest lanciato con /backtest: processo figlio di `telegram`, che dura quanto il calcolo | Calcolo pesante: gira a parte, a bassa priorità, senza segreti e per al massimo 10 minuti (§5.8) |
 | `postgres` | database | Unica fonte di verità |
 
 I processi comunicano solo attraverso PostgreSQL: l'engine controlla le tabelle ogni 2 secondi
@@ -192,7 +196,10 @@ Controlli in ordine; il primo che fallisce scarta il segnale, con il motivo salv
    - stesso `(source, signal_id)`: vincolo `UNIQUE` sul database, che regge anche a due richieste
      simultanee;
    - stesso contenuto (`fingerprint`) entro la durata di una barra: cattura i provider che
-     reinviano lo stesso segnale con un ID nuovo;
+     reinviano lo stesso segnale con un ID nuovo. Non vale per i `close` interni: tutti i `close`
+     hanno lo stesso contenuto, e le strategie del bot ne mandano uno solo per una posizione aperta
+     e al massimo uno per barra; uno ripetuto meno di una barra dopo è il nuovo tentativo di una
+     chiusura non riuscita (§5.5);
    - posizione o ingresso già presenti per la stessa strategia e lo stesso simbolo: indice univoco
      sul database (vedi §5.3).
 5. **Distanza dello stop**: tra 0,3% e 20% del prezzo, configurabile. Uno stop troppo vicino
@@ -202,7 +209,8 @@ Controlli in ordine; il primo che fallisce scarta il segnale, con il motivo salv
 
 Un segnale `close` riduce il rischio, quindi passa solo i controlli su sorgente, strategia (che
 deve accettare quella sorgente), freschezza e duplicati: una strategia spenta, o un simbolo tolto
-dal paniere, può ancora chiudere ciò che ha aperto.
+dal paniere, può ancora chiudere ciò che ha aperto. Una strategia tolta dal file, invece, non è più
+riconosciuta: le sue posizioni restano protette dallo stop e si chiudono con /close.
 
 Un segnale che non si può ancora decidere (manca il prezzo, l'exchange non risponde) resta in coda
 e si riesamina al passo successivo, dove la freschezza decide se vale ancora. Un errore inatteso su
@@ -466,11 +474,54 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 
 ### 5.5 Strategy Engine
 
-- Ogni strategia è una classe con i parametri in YAML e un metodo puro che riceve le barre chiuse e
-  la posizione attuale e restituisce segnali. La stessa classe gira in backtest e in live.
-- Alla chiusura di ogni barra (1h, 4h, 1d, in UTC, con qualche secondo di margine perché la candela
-  sia definitiva) l'engine scarica via REST le ultime N candele chiuse e chiama le strategie attive.
-  La candela in corso non viene mai usata.
+Logica, risultati e scelta delle strategie sono in [STRATEGIES.md](STRATEGIES.md). Qui come girano
+nell'engine.
+
+- **Strategie.** Ogni strategia è una classe (`src/ksb/strategies/`) con i parametri validati dal
+  YAML e un metodo puro che riceve le barre chiuse e restituisce, barra per barra, prezzo,
+  condizione d'ingresso, condizione d'uscita e stop (take profit e trailing facoltativi); in più una
+  durata massima facoltativa (`max_bars`). Cosa farne in base alla posizione lo decidono le stesse
+  regole nel backtest e dal vivo. Un test confronta i segnali calcolati dal vivo, con i soli dati
+  disponibili a ogni chiusura, con quelli del backtest.
+- **Quando.** È un passo del ciclo dell'engine, prima dei segnali in coda. A ogni chiusura di barra
+  del timeframe di una strategia (in UTC), 15 secondi dopo perché la candela sia definitiva,
+  l'engine scarica via REST le candele chiuse che servono, con il riscaldamento degli indicatori, e
+  calcola i segnali. La candela in corso non viene mai usata. Se manca l'ultima barra (exchange in
+  ritardo) o l'exchange dà errore, riprova ogni 15 secondi.
+- **Ingressi solo su barre fresche.** Un `buy` parte solo se il calcolo avviene entro
+  `sources.internal.max_age_seconds` dalla chiusura, meno 30 secondi di margine per il Validator;
+  porta come istante la chiusura della barra. Oltre, gli ingressi di quella barra si scartano con
+  un avviso, che manca solo per le barre già scadute all'avvio dell'engine.
+- **Uscite sempre.** Un `close` si calcola anche in ritardo (con l'istante del calcolo, così passa
+  il controllo di freschezza) e anche per una strategia spenta che ha ancora una posizione. Vale
+  ogni segnale d'uscita delle ultime 10 barre chiuse dopo l'ingresso: un'uscita arrivata a engine
+  fermo si recupera alla ripartenza, e una chiusura non riuscita si ritenta alla barra dopo. La
+  durata massima si conta dall'istante del segnale d'ingresso.
+- **Un segnale alla volta** per strategia e simbolo. Con un segnale in coda (`received`) non se ne
+  crea un altro. Senza posizione si valuta solo l'ingresso; con una posizione aperta solo l'uscita;
+  con una posizione in apertura, in chiusura o da controllare a mano, niente. Lo stato `approved`
+  non conta come attesa: dopo un crash potrebbe restare così per sempre e bloccare la strategia,
+  mentre lo stato della posizione copre già quel caso.
+- **Identificativi deterministici.** L'ID del segnale deriva da strategia, simbolo, timeframe,
+  barra e azione: un ricalcolo della stessa barra, anche dopo un riavvio, produce lo stesso ID e il
+  database lo rifiuta come duplicato.
+- **Isolamento.** Un'eccezione in una strategia si registra nei log, manda un allarme (al massimo
+  uno ogni 10 minuti per strategia) e ripete il calcolo dopo 15 secondi; le altre strategie e il
+  resto dell'engine proseguono.
+- **Backtester e indicatori propri**, al posto di vectorbt o backtrader e di pandas-ta o TA-Lib
+  indicati nella specifica. Il backtest deve riprodurre le regole del bot: esecuzione all'apertura
+  della barra oraria successiva, size calcolata dalla stessa funzione del Risk Manager, rischio
+  aperto massimo, limiti di perdita, controlli del Validator, stop che scattano sull'exchange. Con
+  vectorbt o backtrader queste regole andrebbero riscritte comunque nei loro callback, cioè
+  duplicate in un secondo posto che può divergere dal bot; in più vectorbt porta numba e llvmlite,
+  e backtrader non riceve aggiornamenti da anni. Gli indicatori sono pochi (SMA, EMA, ATR, RSI,
+  ADX, Bollinger, Donchian, rendimento su N barre): scritti su pandas sono poche decine di righe,
+  evitano la libreria C di TA-Lib da compilare sul VPS e non cambiano con la versione di una
+  libreria. I test controllano RSI e ATR con il calcolo di Wilder fatto a mano, Bollinger e
+  Donchian sui valori attesi, l'ADX sul suo comportamento (alto in trend, basso in laterale).
+- **All'avvio** l'engine costruisce tutte le strategie del file: parametri sbagliati, una strategia
+  accesa con la sorgente `internal` spenta o con `max_age_seconds` sotto 60 secondi bloccano
+  l'avvio con il motivo. Paniere e timeframe sono già controllati con il file delle impostazioni.
 - I segnali interni hanno sorgente `internal` e passano per gli stessi controlli di tutti gli altri.
 
 ### 5.6 Portfolio e PnL
@@ -485,7 +536,9 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 ### 5.7 Guardian e kill switch
 
 - Processo separato e minimale: dipende solo dal database, dalle API di Binance (prezzi pubblici,
-  saldi e cancellazioni) e da Telegram per gli allarmi.
+  saldi e cancellazioni) e da Telegram per gli allarmi. Non carica le librerie delle strategie
+  (pandas, numpy, matplotlib), che servono solo all'engine: un loro problema non gli impedisce di
+  partire, e un test lo controlla. Lo stesso vale per bot e API.
 - Ogni 30 secondi controlla gli heartbeat dell'engine e del bot Telegram e calcola l'equity per
   conto suo, separatamente dall'engine: posizioni dal database, prezzi letti direttamente
   dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo).
@@ -539,6 +592,14 @@ Elenco dei comandi e procedura per creare il bot nel README. Qui le scelte di pr
   ricostruisce; il guardian si adegua da solo. Da terminale resta `ksb mode`, a engine fermo.
 - /cancel non cancella gli ordini protettivi: per togliere uno stop si chiude la posizione con
   /close.
+- **/backtest** lancia `ksb backtest` in un processo figlio. Un calcolo lungo nello stesso processo
+  tratterrebbe l'interprete Python e farebbe aspettare anche /pause; in un processo a parte la
+  memoria torna libera alla fine. Il figlio parte a bassa priorità (nice 10) e senza nessuna
+  variabile `KSB_*` dell'ambiente: niente token, chiavi né database, che non gli servono. Uno alla
+  volta, al massimo 10 minuti, poi viene terminato. Gli argomenti sono controllati prima di partire
+  e passati come lista, mai attraverso una shell. In chat arrivano solo i rifiuti previsti
+  (argomenti sbagliati, errori dell'exchange); ogni altro errore va nei log, con un messaggio
+  generico in chat.
 - **Notifiche.** Passano dalla tabella `notifications` (outbox), che il bot svuota ogni 2 secondi,
   dalla più vecchia, verso tutti gli utenti in elenco. Più messaggi ravvicinati partono come uno
   solo: le notifiche informative aspettano fino a 5 secondi, avvisi e allarmi partono subito con
@@ -635,7 +696,7 @@ signalsbot/
 ├── README.md
 ├── .env.example             nomi delle variabili d'ambiente, senza valori       (F2)
 ├── config/                  settings.example.yaml; settings.yaml resta fuori da git (F2, F4)
-├── docs/                    architettura, specifiche, runbook
+├── docs/                    architettura, specifiche, strategie, runbook
 ├── schemas/                 JSON Schema del segnale ed esempi
 ├── scripts/                 export dello schema, smoke test sul testnet         (F1, F2)
 ├── src/ksb/
@@ -653,12 +714,15 @@ signalsbot/
 │   ├── guardian/            kill switch e watchdog                              (F2)
 │   ├── api/                 app FastAPI dei webhook, rate limiter               (F2)
 │   ├── runtime/             costruzione dei processi, ciclo dell'engine, lock,
-│   │                        pipeline dei segnali, operazioni (modalità, capitale) (F2)
+│   │                        pipeline dei segnali, operazioni (modalità, capitale) (F2),
+│   │                        calcolo delle strategie dal vivo (strategies.py)    (F4)
 │   ├── observability/       log strutturati e redazione, audit, notifiche, heartbeat (F2)
 │   ├── security/            segreti cifrati, ksb unlock                         (F5)
-│   ├── telegram_bot/        bot di controllo: comandi, conferme, notifiche      (F3)
-│   ├── strategies/          strategie                                           (F4)
-│   └── backtest/            backtest walk-forward e report                      (F4)
+│   ├── telegram_bot/        bot di controllo: comandi, conferme, notifiche (F3),
+│   │                        /backtest in un processo figlio (backtests.py)      (F4)
+│   ├── strategies/          indicatori e le cinque strategie                    (F4)
+│   └── research/            storico delle candele, backtest, metriche,
+│                            walk-forward, report e grafici                      (F4)
 ├── tests/                   un test per modulo; support/ con exchange simulato,
 │                            Binance finto (HTTP) e orologio controllabile
 └── docker/                  Dockerfile, compose, reverse proxy                  (F5)
@@ -702,7 +766,7 @@ Non erano nella specifica iniziale. Approvate il 3 dicembre 2026, tranne la 6:
 
 ## 13. Differenze rispetto alla versione 0.1
 
-Scelte fatte durante le Fasi 2 e 3, già riportate nelle sezioni indicate:
+Scelte fatte durante le Fasi 2, 3 e 4, già riportate nelle sezioni indicate:
 
 | | Versione 0.1 | Ora | Dove |
 |---|---|---|---|
@@ -732,6 +796,13 @@ Scelte fatte durante le Fasi 2 e 3, già riportate nelle sezioni indicate:
 | 24 | /resume: non descritto | toglie solo i blocchi visti e confermati; i limiti superati ripartono dall'equity del momento | §5.3, §5.8 |
 | 25 | Comandi arrivati in ritardo: non previsti | ignorati oltre 60 secondi, tranne /pause | §5.8 |
 | 26 | Notifiche una per messaggio | raggruppate: le informative aspettano fino a 5 secondi | §5.8 |
+| 27 | Paniere di 5–8 coin, da scegliere | 8 coin in USDC: BTC, ETH, SOL, XRP, NEAR, BNB, LINK, DOGE | §2 |
+| 28 | Processo `worker` per i backtest, con accesso al database | processo figlio del bot, solo per la durata del calcolo, senza database né segreti | §3, §5.8 |
+| 29 | Strategy Engine: le ultime N candele a ogni chiusura | in più: ingressi solo su barre fresche, uscite anche in ritardo e recuperate dopo un riavvio, ID deterministici, strategie isolate | §5.5 |
+| 30 | Strategia: riceve barre e posizione, restituisce segnali | restituisce le condizioni barra per barra; la posizione la gestiscono regole comuni a backtest e live | §5.5 |
+| 31 | Cartella `backtest/` | `research/`: storico, backtest, walk-forward e report; gli indicatori stanno in `strategies/` | §9 |
+| 32 | Backtest con vectorbt o backtrader, indicatori con pandas-ta o TA-Lib (stack della specifica) | backtester e indicatori propri, su pandas e numpy | §5.5 |
+| 33 | Duplicati per contenuto: per tutti i segnali | non per i `close` interni, ritentati alla barra dopo se una chiusura non riesce | §5.2 |
 
 Aggiunte non previste nella versione 0.1, fatte perché servono a far girare e collaudare la Fase 2
 senza Telegram:
@@ -741,6 +812,9 @@ senza Telegram:
 - `scripts/testnet_smoke.py`: ordini veri sul testnet di Binance per verificare che l'adapter
   interpreti bene risposte ed errori reali;
 - `config/settings.example.yaml` e `.env.example`.
+
+In Fase 4, per la ricerca sulle strategie: `ksb data download`, `ksb backtest` e `ksb walkforward`
+(README, "Ricerca e backtest").
 
 Limiti noti, da rivedere nelle fasi indicate:
 
@@ -753,3 +827,7 @@ Limiti noti, da rivedere nelle fasi indicate:
   andrà indicato il suo indirizzo, altrimenti l'allowlist di TradingView rifiuterebbe tutto.
 - Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso si collauda con un file
   di configurazione in USDT.
+- Vicino al limite di drawdown il bot non si blocca: rimpicciolisce i trade finché scendono sotto il
+  minimo dell'exchange e ogni segnale viene scartato, senza blocco formale né allarme critico. La
+  proposta di un blocco formale è in [STRATEGIES.md](STRATEGIES.md) ("Limiti e rischi", punto 6),
+  in attesa di decisione.

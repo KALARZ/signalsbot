@@ -140,6 +140,31 @@ def test_same_content_one_bar_later_is_a_new_signal(world: World) -> None:
     assert _check(world, world.store_signal(signal_id="acme-2")).valid
 
 
+def test_an_internal_close_sent_again_within_the_bar_is_not_a_duplicate(world: World) -> None:
+    # The strategy engine retrying a close that did not happen (ids are per bar).
+    first = world.store_signal(signal_id="trend:BTC/USDC:4h:20261203T080000Z:close", action="close")
+    again = world.store_signal(signal_id="trend:BTC/USDC:4h:20261203T120000Z:close", action="close")
+
+    assert _check(world, first).valid
+    assert _check(world, again).valid
+
+
+def test_a_close_from_a_provider_sent_again_within_the_bar_is_a_duplicate(world: World) -> None:
+    # It could close a position opened in between by a newer signal.
+    validator = _validator(
+        world,
+        sources={"tradingview": SourceSettings(enabled=True, max_age_seconds=120)},
+        strategies={"trend": StrategySettings(enabled=True, sources=["tradingview"])},
+    )
+    first = world.store_signal(source="tradingview", action="close", signal_id="tv-1")
+    again = world.store_signal(source="tradingview", action="close", signal_id="tv-2")
+
+    with world.db.transaction() as s:
+        assert validator.check(s, s.get_one(SignalRecord, first), None).valid
+        verdict = validator.check(s, s.get_one(SignalRecord, again), None)
+    assert verdict.code == "duplicate"
+
+
 # ---------------------------------------------------------------------- prices
 
 

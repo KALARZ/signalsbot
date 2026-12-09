@@ -18,6 +18,10 @@ dependencies = [
     "PyYAML>=6.0",
     "structlog>=24.1",
     "python-telegram-bot>=21.6,<23",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=15",
+    "matplotlib>=3.8",
 ]
 
 [project.scripts]
@@ -64,5 +68,5 @@ plugins = ["pydantic.mypy"]
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["ccxt", "ccxt.*"]
+module = ["ccxt", "ccxt.*", "pandas", "pandas.*", "pyarrow", "pyarrow.*"]
 ignore_missing_imports = true

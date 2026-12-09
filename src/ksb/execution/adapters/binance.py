@@ -26,19 +26,21 @@ import json
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeVar
 
 import ccxt
 
-from ksb.core.enums import OrderSide, OrderStatus, OrderType
+from ksb.core.enums import OrderSide, OrderStatus, OrderType, Timeframe
 from ksb.core.ids import IdRole, order_list_id, parse_client_order_id
 from ksb.core.numbers import canonical, canonical_str
 from ksb.core.timeutil import Clock
 from ksb.execution.adapters.base import (
+    MAX_CANDLES,
     Balance,
     BrokerAdapter,
+    Candle,
     ExchangeError,
     ExchangeUnavailable,
     ExecutedTrade,
@@ -267,6 +269,25 @@ class BinanceAdapter(BrokerAdapter):
         if bid <= 0 or ask < bid:
             raise ExchangeUnavailable(f"no usable order book for {symbol}")
         return Quote(symbol=symbol, bid=bid, ask=ask, ts=self.clock.now())
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]:
+        if not 1 <= limit <= MAX_CANDLES:
+            raise ValueError(f"limit must be between 1 and {MAX_CANDLES}")
+        params = {"symbol": _market_id(symbol), "interval": timeframe.value, "limit": str(limit)}
+        if start is not None:
+            params["startTime"] = str(int(start.timestamp() * 1000))
+        rows = self._read(lambda: self._client.publicGetKlines(params))
+        candles = _parsed(lambda: [_candle(row) for row in rows])
+        # Binance includes the bar in progress: only bars closed by now are returned.
+        closed_by = self.clock.now() - timedelta(seconds=timeframe.seconds)
+        return [c for c in candles if c.open_time <= closed_by]
 
     # ------------------------------------------------------------------ account
 
@@ -665,6 +686,18 @@ def _rules(entry: Mapping[str, Any]) -> SymbolRules:
         ),
         order_types=frozenset(str(t) for t in entry["orderTypes"]),
         oco_allowed=bool(entry.get("ocoAllowed", False)),
+    )
+
+
+def _candle(row: Sequence[Any]) -> Candle:
+    """A kline: [open time, open, high, low, close, volume, close time, ...]."""
+    return Candle(
+        open_time=_ms(row[0]),
+        open=_dec(row[1]),
+        high=_dec(row[2]),
+        low=_dec(row[3]),
+        close=_dec(row[4]),
+        volume=_dec(row[5]),
     )
 
 

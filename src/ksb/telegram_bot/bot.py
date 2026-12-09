@@ -27,7 +27,7 @@ import hashlib
 import re
 import time
 import warnings
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import time as clock_time
@@ -79,7 +79,7 @@ from ksb.db.session import DATABASE_DOWN
 from ksb.observability.logging import get_logger
 from ksb.runtime.errors import LockLost, StartupRefused
 from ksb.runtime.locks import ProcessLock
-from ksb.telegram_bot import texts
+from ksb.telegram_bot import backtests, texts
 from ksb.telegram_bot.actions import (
     CONFIRM_SECONDS,
     PERIODS,
@@ -129,6 +129,12 @@ class Prices(Protocol):
         ...
 
 
+class BacktestRunner(Protocol):
+    async def run(
+        self, strategy: str, symbol: str, timeframe: str, period: str
+    ) -> backtests.Outcome: ...
+
+
 class Delivery(Enum):
     SENT = "sent"
     RETRY = "retry"  # network trouble: try again later
@@ -150,6 +156,7 @@ class ControlBot:
         panel: Panel,
         settings: Settings,
         prices: Prices,
+        backtester: BacktestRunner,
         clock: Clock,
         lock: ProcessLock,
         monotonic: Callable[[], float] = time.monotonic,
@@ -158,6 +165,7 @@ class ControlBot:
         self.panel = panel
         self.settings = settings
         self.prices = prices
+        self.backtester = backtester
         self.clock = clock
         self.lock = lock
         self.monotonic = monotonic
@@ -173,6 +181,7 @@ class ControlBot:
         self._outbox_failures = 0
         self._outbox_retry_at = 0.0
         self._polling_logged_at = -STRANGER_LOG_SECONDS
+        self._backtesting = False
         if not self.allowed:
             raise ValueError("telegram.allowed_user_ids is empty")
         self._register()
@@ -424,8 +433,50 @@ class ControlBot:
         view = await self._run(self.panel.pnl, period)
         await self._reply(update, texts.pnl(view, self.quote))
 
-    async def cmd_backtest(self, update: Update, _context: Context) -> None:
-        await self._reply(update, texts.backtest())
+    async def cmd_backtest(self, update: Update, context: Context) -> None:
+        args = list(context.args or [])
+        if not backtests.well_formed(args):
+            await self._reply(update, texts.backtest_usage())
+            return
+        if self._backtesting:
+            await self._reply(update, texts.backtest_busy())
+            return
+        self._backtesting = True  # one at a time: it takes minutes of CPU
+        try:
+            await self._reply(update, texts.backtest_started(args))
+        except BaseException:
+            self._backtesting = False
+            raise
+        chat_id, _ = _ids(update)
+        self._spawn(self._backtest(chat_id, update.effective_message, args))
+
+    async def _backtest(self, chat_id: int, asked: Message | None, args: list[str]) -> None:
+        """Run it in its process (the bot keeps answering), then send report and chart."""
+        strategy, symbol, timeframe, period = args
+        outcome: backtests.Outcome | None = None
+        try:
+            outcome = await self.backtester.run(strategy, symbol, timeframe, period)
+        except Exception:
+            log.exception("backtest_error")
+        finally:
+            self._backtesting = False
+        if outcome is None:
+            await self._send(chat_id, texts.backtest_failed(), reply_to=asked)
+        elif outcome.timed_out:
+            minutes = round(backtests.TIMEOUT_SECONDS / 60)
+            await self._send(chat_id, texts.backtest_timeout(minutes), reply_to=asked)
+        elif not outcome.ok:
+            text = (
+                texts.backtest_failed()
+                if outcome.refused is None
+                else texts.backtest_refused(outcome.refused)
+            )
+            await self._send(chat_id, text, reply_to=asked)
+        else:
+            for piece in split_text(outcome.text):
+                await self._send(chat_id, piece, reply_to=asked)
+            if outcome.chart is not None:
+                await self._send_photo(chat_id, outcome.chart, texts.backtest_caption(args))
 
     async def cmd_unknown(self, update: Update, _context: Context) -> None:
         await self._reply(update, texts.unknown_command())
@@ -796,9 +847,19 @@ class ControlBot:
             if reply_to is None
             else ReplyParameters(message_id=reply_to.message_id, allow_sending_without_reply=True)
         )
+        await self._retrying(
+            lambda: self.app.bot.send_message(chat_id, text, reply_parameters=reply)
+        )
+
+    async def _send_photo(self, chat_id: int, image: bytes, caption: str) -> None:
+        await self._retrying(
+            lambda: self.app.bot.send_photo(chat_id, photo=image, caption=caption[:1024])
+        )
+
+    async def _retrying(self, call: Callable[[], Awaitable[object]]) -> None:
         for attempt in range(1, SEND_ATTEMPTS + 1):
             try:
-                await self.app.bot.send_message(chat_id, text, reply_parameters=reply)
+                await call()
                 return
             except (Forbidden, BadRequest, ChatMigrated) as exc:
                 log.warning("telegram_send_refused", error=str(exc)[:200])

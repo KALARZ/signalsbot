@@ -140,6 +140,10 @@ def _health(settings: Settings, clock: Clock) -> ExchangeHealth:
 def build_engine(
     *, db: Database, settings: Settings, secrets: Secrets, mode: Mode, clock: Clock
 ) -> EngineService:
+    # pandas and numpy: only the engine loads them. The guardian must start even if
+    # the strategies' libraries are broken.
+    from ksb.runtime.strategies import StrategyRunner
+
     cfg = settings.execution
     health = _health(settings, clock)
     adapter = MonitoredAdapter(exchange_for(mode, settings, secrets, clock), health)
@@ -174,6 +178,14 @@ def build_engine(
         lock=lock_for(db.engine, "engine"),
         clock=clock,
         paper_capital=settings.paper.initial_balance if mode is Mode.PAPER else None,
+        strategies=StrategyRunner(
+            db=db,
+            settings=settings,
+            adapter=adapter,
+            mode=mode,
+            venue=engine.venue,
+            clock=clock,
+        ),
     )
 
 
@@ -241,11 +253,13 @@ class PublicPrices:
 
 
 def build_telegram(
-    *, db: Database, settings: Settings, secrets: Secrets, clock: Clock
+    *, db: Database, settings: Settings, secrets: Secrets, clock: Clock, config: Path
 ) -> ControlBot:
+    """The bot; ``config`` is the settings file, read again by /backtest's process."""
     from telegram.ext import Application
 
     from ksb.telegram_bot.actions import Panel
+    from ksb.telegram_bot.backtests import Backtests
     from ksb.telegram_bot.bot import ControlBot
 
     token = secrets.telegram_bot_token
@@ -261,6 +275,7 @@ def build_telegram(
         panel=Panel(db=db, settings=settings, clock=clock),
         settings=settings,
         prices=PublicPrices(settings, clock),
+        backtester=Backtests(config=str(config.resolve())),
         clock=clock,
         lock=lock_for(db.engine, "telegram"),
     )

@@ -249,6 +249,7 @@ def exchange_banned(mode: Mode, minutes: int) -> str:
 STEP_NAMES = {
     "rules": "regole dei simboli",
     "reconcile": "riconciliazione",
+    "strategies": "calcolo dei segnali delle strategie",
     "signals": "elaborazione dei segnali",
     "orders": "controllo degli ordini",
     "equity": "calcolo dell'equity",
@@ -267,6 +268,28 @@ def engine_error(mode: Mode, step: str, *, entries_held: bool) -> str:
     return (
         f"{tag(mode)} · 🛑 Errore interno dell'engine ({STEP_NAMES.get(step, step)}).{after} "
         "Dettagli nei log."
+    )
+
+
+def strategy_entries_dropped(mode: Mode, strategy: str, timeframe: str, close: str) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ Strategia {strategy} ({timeframe}): nessun nuovo ingresso dalla barra "
+        f"chiusa alle {close}, calcolata troppo tardi (dati dell'exchange in ritardo o engine "
+        "occupato: dettagli nei log). Le uscite delle posizioni aperte si calcolano lo stesso."
+    )
+
+
+def strategy_failed(mode: Mode, strategy: str) -> str:
+    return (
+        f"{tag(mode)} · 🛑 Strategia {strategy}: errore interno nel calcolo dei segnali, riprovo "
+        "(dettagli nei log). Gli stop delle posizioni aperte restano sull'exchange."
+    )
+
+
+def strategy_signal_invalid(mode: Mode, strategy: str, symbol: str) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ Strategia {strategy}: segnale su {symbol} non valido, non inviato "
+        "(controlla i parametri della strategia; dettagli nei log)."
     )
 
 

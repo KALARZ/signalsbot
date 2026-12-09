@@ -21,7 +21,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
-from ksb.core.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from ksb.core.enums import OrderSide, OrderStatus, OrderType, Timeframe, TimeInForce
 
 #: Order statuses an exchange snapshot can report (``intent``/``submitting``/... are ours only).
 EXCHANGE_STATUSES = frozenset(
@@ -70,6 +70,22 @@ class Quote:
     bid: Decimal
     ask: Decimal
     ts: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Candle:
+    """One closed bar. ``open_time`` is when the bar starts (UTC); volume is in the base asset."""
+
+    open_time: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+
+
+#: Most bars one ``fetch_candles`` call returns (Binance's limit per request).
+MAX_CANDLES = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +242,21 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def fetch_quote(self, symbol: str) -> Quote:
         """Return the best bid and ask."""
+
+    @abstractmethod
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]:
+        """Closed bars, oldest first, at most ``limit`` (up to ``MAX_CANDLES``).
+
+        From the first bar that opens at or after ``start`` when given, else the latest
+        ones. The bar still open is never returned.
+        """
 
     @abstractmethod
     def fetch_balances(self) -> dict[str, Balance]:

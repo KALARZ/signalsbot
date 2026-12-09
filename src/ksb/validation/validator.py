@@ -9,7 +9,8 @@ Checks in order; the first that fails rejects the signal with its reason:
 3. freshness: not older than its source allows, not expired, not from the future;
 4. duplicates: no signal with the same content (fingerprint) within one bar.
    Exact repeats are stopped at ingestion by a unique key, a second position on
-   the same strategy and symbol by the Risk Manager and a unique index;
+   the same strategy and symbol by the Risk Manager and a unique index. Internal
+   closes are exempt: see ``_duplicate``;
 5. stop distance (entries): within the configured range, as a share of the price;
 6. price drift (entries): since the signal, the market has moved less than a
    fraction of the distance between price and stop.
@@ -43,6 +44,7 @@ from ksb.validation.strategies import strategy_enabled
 
 HUNDRED = Decimal(100)
 FUTURE_TOLERANCE = timedelta(seconds=5)
+INTERNAL = "internal"  # the bot's own source: its strategies and the manual signals
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +124,16 @@ class SignalValidator:
         return None
 
     def _duplicate(self, s: Session, record: SignalRecord, signal: Signal) -> Verdict | None:
-        """Same content received earlier, within one bar: a provider sending it again."""
+        """Same content received earlier, within one bar: a provider sending it again.
+
+        Not for internal closes. Every close has the same content, and the strategy
+        engine sends one only for an open position, at most once per bar (its ids
+        are per bar): one sent again less than a bar later is the retry of a close
+        that did not happen, and must pass. A manual close sent twice finds nothing
+        left to close the second time.
+        """
+        if signal.source == INTERNAL and signal.action is Action.CLOSE:
+            return None
         bar = timedelta(seconds=signal.timeframe.seconds)
         earlier = s.scalars(
             select(SignalRecord.id)

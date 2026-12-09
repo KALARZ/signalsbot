@@ -17,14 +17,18 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
+from ksb.core.enums import Timeframe
 from ksb.core.timeutil import Clock
 from ksb.execution.adapters.base import (
+    MAX_CANDLES,
     Balance,
     BrokerAdapter,
+    Candle,
     ExchangeError,
     ExecutedTrade,
     OcoRequest,
@@ -42,11 +46,20 @@ VENUE = "paper"
 
 
 class MarketData(Protocol):
-    """Public rules and prices (``BinanceAdapter.market_data``)."""
+    """Public rules, prices and bars (``BinanceAdapter.market_data``)."""
 
     def load_rules(self, symbols: Sequence[str]) -> dict[str, SymbolRules]: ...
 
     def fetch_quote(self, symbol: str) -> Quote: ...
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]: ...
 
 
 class PaperAdapter(BrokerAdapter):
@@ -83,6 +96,16 @@ class PaperAdapter(BrokerAdapter):
             self.sim.set_quote(symbol, quote.bid, quote.ask)
             self._save_if_changed()
         return quote
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]:
+        return self.market.fetch_candles(symbol, timeframe, start=start, limit=limit)
 
     def fetch_balances(self) -> dict[str, Balance]:
         self._refresh(self._active_symbols())

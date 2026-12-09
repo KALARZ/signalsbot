@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import re
 import signal
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from decimal import Decimal
@@ -24,6 +26,7 @@ from ksb.execution.adapters.base import Balance, ExchangeUnavailable
 from ksb.runtime import admin, factory
 from ksb.runtime.errors import LockLost, ModeChanged
 from ksb.runtime.locks import lock_for
+from ksb.strategies import configured_strategies
 
 D = Decimal
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +77,8 @@ def test_the_example_settings_are_valid() -> None:
     settings = load_settings(EXAMPLE)
 
     assert not settings.api.enabled and settings.strategy("manual") is not None
+    built = configured_strategies(settings)  # every strategy of the example builds
+    assert [name for name in built if settings.strategies[name].enabled] == ["rotation"]
     secret_key = re.compile(r"^\s*[a-z_]*(secret|token|password|api_key)[a-z_]*\s*:", re.M)
     assert not secret_key.search(EXAMPLE.read_text(encoding="utf-8"))
 
@@ -415,3 +420,23 @@ def test_waiting_for_the_database_ends_on_request(monkeypatch: pytest.MonkeyPatc
     _modes(monkeypatch)  # never asked
 
     assert cli.wait_for_mode(object(), stopping, process="engine") is None  # type: ignore[arg-type]
+
+
+def test_only_the_engine_loads_the_libraries_of_the_strategies() -> None:
+    # The guardian (kill switch), the bot and the API must start even if pandas, numpy
+    # or matplotlib were broken, and without their memory.
+    code = (
+        "import sys\n"
+        "from ksb import cli\n"
+        "from ksb.runtime import factory\n"
+        "import ksb.telegram_bot.backtests\n"
+        "heavy = {'pandas', 'numpy', 'matplotlib', 'pyarrow'} & set(sys.modules)\n"
+        "if heavy:\n"
+        "    sys.exit('loaded: ' + ', '.join(sorted(heavy)))\n"
+    )
+
+    done = subprocess.run(  # noqa: S603 - this interpreter and a fixed snippet
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False
+    )
+
+    assert done.returncode == 0, done.stderr

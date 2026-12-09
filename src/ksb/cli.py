@@ -7,6 +7,9 @@
     ksb capital show | deposit N | withdraw N
     ksb signal inject buy|close SYMBOL --strategy NAME [...]
     ksb status
+    ksb data download [...]            historical bars for the backtests (no database needed)
+    ksb walkforward [...]              walk-forward analysis of the strategies, with a report
+    ksb backtest STRATEGY SYMBOL TIMEFRAME PERIOD   one backtest with the current parameters
 
 Settings come from the YAML file (``--config``, else ``$KSB_CONFIG``, else
 config/settings.yaml); secrets from environment variables only.
@@ -32,6 +35,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal
+from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
@@ -207,7 +211,9 @@ def cmd_api(args: argparse.Namespace, secrets: Secrets) -> int:
 def cmd_telegram(args: argparse.Namespace, secrets: Secrets) -> int:
     settings = read_settings(args)
     db = factory.open_database(secrets)
-    bot = factory.build_telegram(db=db, settings=settings, secrets=secrets, clock=SystemClock())
+    bot = factory.build_telegram(
+        db=db, settings=settings, secrets=secrets, clock=SystemClock(), config=Path(args.config)
+    )
     try:
         factory.read_mode(db)
     except DATABASE_DOWN:
@@ -422,6 +428,30 @@ def print_capital(view: admin.CapitalView, asset: str, *, recent: bool = True) -
 # ====================================================================== plumbing
 
 
+def cmd_data_download(args: argparse.Namespace) -> int:
+    from ksb.research import commands  # pandas: loaded only by the research commands
+
+    return commands.download(read_settings(args), args)
+
+
+def cmd_walkforward(args: argparse.Namespace) -> int:
+    from ksb.research import commands
+
+    try:
+        return commands.walkforward(read_settings(args), args)
+    except ValueError as exc:
+        raise StartupRefused(str(exc)) from None
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    from ksb.research import commands
+
+    try:
+        return commands.backtest(read_settings(args), args)
+    except ValueError as exc:
+        raise StartupRefused(str(exc)) from None
+
+
 def read_settings(args: argparse.Namespace) -> Settings:
     try:
         return load_settings(args.config)
@@ -499,11 +529,50 @@ def build_parser() -> argparse.ArgumentParser:
     inject.set_defaults(handler=cmd_signal_inject)
 
     commands.add_parser("status", help="stato del sistema").set_defaults(handler=cmd_status)
+
+    data = commands.add_parser("data", help="dati storici").add_subparsers(
+        dest="data_command", required=True, metavar="AZIONE"
+    )
+    download = data.add_parser(
+        "download", help="scarica o aggiorna le candele (dati pubblici di Binance, senza chiavi)"
+    )
+    download.add_argument("--symbol", action="append", help="es. BTC/USDC (ripetibile)")
+    download.add_argument(
+        "--timeframe", action="append", choices=[t.value for t in Timeframe], help="ripetibile"
+    )
+    download.add_argument(
+        "--traded",
+        action="store_true",
+        help="le coppie del paniere invece di quelle di research.history_quote",
+    )
+    download.set_defaults(handler=cmd_data_download, offline=True)
+
+    walk = commands.add_parser(
+        "walkforward", help="analisi walk-forward delle strategie, con report e grafici"
+    )
+    walk.add_argument("--strategy", action="append", help="solo questa strategia (ripetibile)")
+    walk.add_argument("--out", help="cartella del report (predefinita: in research.reports_dir)")
+    walk.set_defaults(handler=cmd_walkforward, offline=True)
+
+    test = commands.add_parser(
+        "backtest", help="backtest di una strategia con i parametri attuali (non out-of-sample)"
+    )
+    test.add_argument("strategy", help="nome della strategia nel file di configurazione")
+    test.add_argument("symbol", help="es. BTC/USDC, BTC, oppure tutti")
+    test.add_argument("timeframe", help="1h, 4h, 1d...")
+    test.add_argument("period", help="es. 30d, 12w, 6m, 2y")
+    test.add_argument("--update", action="store_true", help="aggiorna prima le candele")
+    test.add_argument("--chart", help="file PNG del grafico dell'equity")
+    test.set_defaults(handler=cmd_backtest, offline=True)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "offline", False):  # research: no database, no keys
+        configure_logging(level=args.log_level, secrets=[])
+        offline: Callable[[argparse.Namespace], int] = args.handler
+        return run_command(args, lambda: offline(args))
     try:
         secrets = Secrets.from_env()
     except ValueError as exc:
@@ -511,8 +580,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_REFUSED
     configure_logging(level=args.log_level, secrets=secrets.secret_values())
     handler: Callable[[argparse.Namespace, Secrets], int] = args.handler
+    return run_command(args, lambda: handler(args, secrets))
+
+
+def run_command(args: argparse.Namespace, command: Callable[[], int]) -> int:
     try:
-        return handler(args, secrets)
+        return command()
     except (StartupRefused, admin.Refused) as exc:
         log.error("refused", command=args.command, reason=str(exc))
         print(f"Rifiutato: {exc}", file=sys.stderr)

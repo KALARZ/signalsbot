@@ -12,6 +12,7 @@ import asyncio
 import itertools
 import json
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -25,6 +26,7 @@ from telegram.request import BaseRequest, RequestData
 from ksb.core.enums import Mode
 from ksb.runtime.locks import LocalLock
 from ksb.telegram_bot.actions import Panel
+from ksb.telegram_bot.backtests import Outcome
 from ksb.telegram_bot.bot import ControlBot
 from tests.support.clock import FakeClock
 from tests.support.world import World
@@ -51,6 +53,7 @@ class FakeTelegram(BaseRequest):
         self.clock = clock
         self.calls: list[Call] = []
         self.messages: dict[int, dict[str, Any]] = {}  # the bot's messages, as last edited
+        self.photos: list[tuple[str, bytes]] = []  # caption and image of each photo sent
         self.history: list[dict[str, Any]] = []  # every version: a phone may show an old one
         self.updates: list[dict[str, Any]] = []  # what the next getUpdates returns
         self._failures: list[tuple[str, Exception | tuple[int, dict[str, Any]]]] = []
@@ -80,6 +83,9 @@ class FakeTelegram(BaseRequest):
     ) -> tuple[int, bytes]:
         name = url.rsplit("/", 1)[-1]
         params = dict(request_data.parameters) if request_data is not None else {}
+        if name == "sendPhoto" and request_data is not None and request_data.multipart_data:
+            [(_, image, _)] = request_data.multipart_data.values()
+            self.photos.append((str(params.get("caption", "")), bytes(image)))
         if name == "getUpdates" and not self.updates:
             await asyncio.sleep(0.01)  # long polling: nothing new for a moment
         for index, (failing, failure) in enumerate(self._failures):
@@ -188,6 +194,12 @@ class FakeTelegram(BaseRequest):
             self.messages[message_id] = message
             self.history.append(message)
             return message
+        if name == "sendPhoto":
+            message = self._message(int(params["chat_id"]), next(self._ids), {"text": ""})
+            del message["text"]
+            photo = {"file_id": "p", "file_unique_id": "p", "width": 800, "height": 500}
+            message.update(photo=[photo], caption=params.get("caption", ""))
+            return message
         if name == "getUpdates":
             updates, self.updates = self.updates, []
             return updates
@@ -248,6 +260,22 @@ class VirtualTime:
         await self.settle(tasks)
 
 
+class FakeBacktests:
+    """``ksb backtest`` as the bot sees it: an outcome after ``seconds`` of virtual time."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.outcome = Outcome(ok=True, text="Backtest trend [4h]\nROI +12,3%", chart=b"PNG")
+        self.seconds = 0.0
+        self.sleep: Callable[[float], Awaitable[None]] | None = None
+
+    async def run(self, strategy: str, symbol: str, timeframe: str, period: str) -> Outcome:
+        self.calls.append([strategy, symbol, timeframe, period])
+        if self.seconds and self.sleep is not None:
+            await self.sleep(self.seconds)
+        return self.outcome
+
+
 class FakePrices:
     def __init__(self, world: World) -> None:
         self.world = world
@@ -268,6 +296,7 @@ class Harness:
     polling: FakeTelegram  # the connection that polls for updates
     bot: ControlBot
     prices: FakePrices
+    backtests: FakeBacktests
     time: VirtualTime
     monotonic: list[float] = field(default_factory=lambda: [1000.0])
     _updates: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
@@ -291,19 +320,22 @@ class Harness:
             .build()
         )
         prices = FakePrices(world)
+        backtests = FakeBacktests()
         monotonic = [1000.0]
         bot = ControlBot(
             application=application,
             panel=Panel(db=world.db, settings=settings, clock=world.clock),
             settings=settings,
             prices=prices,
+            backtester=backtests,
             clock=world.clock,
             lock=LocalLock(f"telegram-test-{id(telegram)}"),
             monotonic=lambda: monotonic[0],
         )
         virtual = VirtualTime(world.clock)
         bot.sleep = virtual.sleep
-        return cls(world, telegram, polling, bot, prices, virtual, monotonic)
+        backtests.sleep = virtual.sleep
+        return cls(world, telegram, polling, bot, prices, backtests, virtual, monotonic)
 
     async def start(self) -> None:
         await self.bot.app.initialize()

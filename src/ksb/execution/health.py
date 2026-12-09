@@ -6,10 +6,13 @@ from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import TypeVar
 
+from ksb.core.enums import Timeframe
 from ksb.core.timeutil import Clock
 from ksb.execution.adapters.base import (
+    MAX_CANDLES,
     Balance,
     BrokerAdapter,
+    Candle,
     ExchangeUnavailable,
     ExecutedTrade,
     IpBanned,
@@ -127,6 +130,18 @@ class MonitoredAdapter(BrokerAdapter):
 
     def fetch_quote(self, symbol: str) -> Quote:
         return self._call(lambda: self.inner.fetch_quote(symbol))
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]:
+        return self._call(
+            lambda: self.inner.fetch_candles(symbol, timeframe, start=start, limit=limit)
+        )
 
     def fetch_balances(self) -> dict[str, Balance]:
         return self._call(self.inner.fetch_balances)

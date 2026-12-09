@@ -9,16 +9,20 @@
 venue: binance
 quote_asset: USDC
 
-# Paniere: tutti i simboli quotati in quote_asset. La scelta definitiva arriva con le
-# strategie (Fase 4). L'engine non parte se un simbolo non è quotato sull'exchange.
+# Paniere: tutti i simboli quotati in quote_asset; le strategie lo usano tutto, salvo una
+# lista symbols loro. È quello dell'analisi delle strategie (docs/STRATEGIES.md): le monete
+# più liquide quotate in USDC su Binance. L'engine non parte se un simbolo non è quotato.
 # Sul testnet alcune coppie in USDC possono mancare: in quel caso usa un file a parte
 # con quote_asset: USDT e simboli in USDT, e passalo con --config (o KSB_CONFIG).
 symbols:
   - BTC/USDC
   - ETH/USDC
   - SOL/USDC
-  - BNB/USDC
   - XRP/USDC
+  - NEAR/USDC
+  - BNB/USDC
+  - LINK/USDC
+  - DOGE/USDC
 
 timeframes: [1h, 4h, 1d]
 
@@ -27,14 +31,52 @@ sources:
   internal: {enabled: true, max_age_seconds: 300}
   tradingview: {enabled: false, max_age_seconds: 120}
 
-# Strategie autorizzate a operare. Fino alla Fase 4 serve solo quella per i segnali manuali
-# (ksb signal inject), che passano da Validator e Risk Manager come tutti gli altri.
+# Strategie autorizzate a operare. "manual" serve ai segnali manuali (ksb signal inject),
+# che passano da Validator e Risk Manager come tutti gli altri.
+# Quelle con "kind" sono le strategie del bot: l'engine ne calcola i segnali a ogni chiusura
+# di barra del loro timeframe. Logica, risultati e scelta: docs/STRATEGIES.md.
+# I parametri sono quelli scelti dall'analisi walk-forward del 09/12/2026 sugli ultimi 24
+# mesi: rifai l'analisi ogni 6 mesi (ksb walkforward) e aggiornali. Un parametro omesso
+# prende il valore predefinito del codice. Le strategie spente restano disponibili per
+# ksb backtest, /backtest e ksb walkforward.
 strategies:
   manual:
     enabled: true
     sources: [internal]
+  # Raccomandata: la più stabile out-of-sample (Sharpe 1,47, drawdown 11,5%).
+  # Richiede BTC nel paniere (filtro di regime).
+  rotation:
+    enabled: true
+    kind: rs_rotation
+    timeframes: [1d]
+    params: {lookback_bars: 30, top: 3, stop_atr: 3.0}
+  # Buona ma soffre i limiti di perdita del conto: da aggiungere eventualmente in seguito.
+  trend:
+    enabled: false
+    kind: ema_adx_trend
+    timeframes: [4h]
+    params: {fast: 50, slow: 200, adx_min: 15.0, stop_atr: 3.0}
+  # volume_mult 1.0 e non 2.0: sulle coppie USDC i picchi di volume non sono quelli delle
+  # coppie USDT su cui è stata fatta l'analisi (docs/STRATEGIES.md).
+  breakout:
+    enabled: false
+    kind: donchian_breakout
+    timeframes: [1d]
+    params: {entry_period: 55, exit_period: 20, volume_mult: 1.0, stop_atr: 2.0}
+  # Buona sulla carta ma fragile (su 1h drawdown del 65%): sconsigliata.
+  momentum:
+    enabled: false
+    kind: mtf_momentum
+    timeframes: [4h]
+    params: {trend_bars: 30, trigger_rsi: 50.0, stop_atr: 2.0}
+  # Scartata: perde out-of-sample. Resta qui solo per i backtest.
+  reversion:
+    enabled: false
+    kind: bollinger_rsi_reversion
+    timeframes: [4h]
+    params: {bb_std: 2.0, rsi_max: 30.0, stop_atr: 2.0}
 
-# Limiti in vigore (percentuali dell'equity). Da Telegram (Fase 3) si potranno cambiare,
+# Limiti in vigore (percentuali dell'equity). Da Telegram (/risk) si possono cambiare,
 # ma mai oltre risk_hard_caps, che si alzano solo modificando questo file sul server.
 risk_limits:
   risk_per_trade_pct: 1
@@ -86,3 +128,21 @@ paper:
   state_path: data/paper_exchange.json
 
 report_timezone: Europe/Rome
+
+# Dati storici, backtest e analisi walk-forward (ksb data, ksb backtest, ksb walkforward,
+# /backtest). I valori sono quelli predefiniti.
+research:
+  data_dir: data/candles
+  reports_dir: reports
+  # Storico delle stesse monete in USDT: più lungo e profondo di quello in USDC, che
+  # inizia nel 2023-2024. null: le coppie del paniere.
+  history_quote: USDT
+  download_from: 2017-08-01
+  start: 2018-01-01            # l'analisi parte da qui; le barre prima servono da riscaldamento
+  costs:                       # oltre alla commissione (sizing.fee_rate_pct)
+    spread_pct: 0.05           # spread intero tra denaro e lettera
+    slippage_pct: 0.05         # ordini a mercato
+    stop_slippage_pct: 0.2     # sotto il prezzo degli stop
+  in_sample_months: 24
+  out_of_sample_months: 6
+  min_trades: 30               # trade out-of-sample sotto i quali una strategia è scartata

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -81,13 +82,44 @@ class SourceSettings(_Strict):
     max_age_seconds: Annotated[int, Field(ge=5, le=3600)] = 120
 
 
+MIN_STRATEGY_SECONDS = 3600  # the bot's own strategies: 1h bars or longer
+
+
 class StrategySettings(_Strict):
-    """A strategy allowed to trade. ``symbols``/``timeframes`` default to the whole basket."""
+    """A strategy allowed to trade. ``symbols``/``timeframes`` default to the whole basket.
+
+    With ``kind`` it is one of the bot's own strategies (``ksb.strategies``): the engine
+    computes its signals at every close of a bar of its single timeframe, with ``params``
+    (checked against the strategy's own model when the engine starts). Without ``kind``
+    its signals come from outside (TradingView, providers, ``ksb signal inject``).
+    """
 
     enabled: bool = False
     sources: list[str] = Field(default_factory=lambda: ["internal"])
     symbols: list[Symbol] | None = None
     timeframes: list[Timeframe] | None = None
+    kind: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{1,40}$")] | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_kind(self) -> StrategySettings:
+        if self.kind is None:
+            if self.params:
+                raise ValueError("params need a kind")
+            return self
+        if self.timeframes is None or len(self.timeframes) != 1:
+            raise ValueError(f"strategy of kind {self.kind}: list exactly one timeframe")
+        if self.timeframes[0].seconds < MIN_STRATEGY_SECONDS:
+            # Backtests execute on hourly bars: a shorter timeframe could not be tested.
+            raise ValueError(f"strategy of kind {self.kind}: timeframe of at least 1h")
+        if "internal" not in self.sources:
+            raise ValueError(f"strategy of kind {self.kind}: its signals have source internal")
+        return self
+
+    @property
+    def timeframe(self) -> Timeframe | None:
+        """The timeframe of one of the bot's own strategies."""
+        return self.timeframes[0] if self.kind is not None and self.timeframes else None
 
 
 class ExecutionSettings(_Strict):
@@ -146,6 +178,30 @@ class PaperSettings(_Strict):
     state_path: str = "data/paper_exchange.json"
 
 
+class CostSettings(_Strict):
+    """Costs of the backtests on top of the fee (``sizing.fee_rate_pct``). Percentages."""
+
+    spread_pct: Annotated[Decimal, Field(ge=0, le=2)] = Decimal("0.05")  # whole bid-ask spread
+    slippage_pct: Annotated[Decimal, Field(ge=0, le=2)] = Decimal("0.05")  # market orders
+    stop_slippage_pct: Annotated[Decimal, Field(ge=0, le=5)] = Decimal("0.2")  # below a stop
+
+
+class ResearchSettings(_Strict):
+    """Historical data, backtests and walk-forward analysis (``ksb data``, ``ksb backtest``)."""
+
+    data_dir: str = "data/candles"
+    reports_dir: str = "reports"
+    # History of the same coins in another quote (longer and deeper than the USDC pairs);
+    # null: the pairs of the basket themselves.
+    history_quote: Annotated[str, StringConstraints(pattern=r"^[A-Z0-9]{2,10}$")] | None = "USDT"
+    download_from: date = date(2017, 8, 1)
+    start: date = date(2018, 1, 1)  # the analysis starts here; earlier bars only warm up
+    costs: CostSettings = Field(default_factory=CostSettings)
+    in_sample_months: Annotated[int, Field(ge=6, le=72)] = 24
+    out_of_sample_months: Annotated[int, Field(ge=1, le=24)] = 6
+    min_trades: Annotated[int, Field(ge=1, le=10_000)] = 30  # out-of-sample, for a verdict
+
+
 class Settings(_Strict):
     """Everything that is not a secret."""
 
@@ -170,6 +226,7 @@ class Settings(_Strict):
     api: ApiSettings = Field(default_factory=ApiSettings)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     paper: PaperSettings = Field(default_factory=PaperSettings)
+    research: ResearchSettings = Field(default_factory=ResearchSettings)
     report_timezone: str = "Europe/Rome"
 
     @model_validator(mode="after")
@@ -184,6 +241,8 @@ class Settings(_Strict):
             extra = set(strategy.symbols or []) - set(self.symbols)
             if extra:
                 raise ValueError(f"strategy {name}: symbols outside the basket: {sorted(extra)}")
+            if strategy.timeframe is not None and strategy.timeframe not in self.timeframes:
+                raise ValueError(f"strategy {name}: {strategy.timeframe} is not in timeframes")
         return self
 
     def strategy(self, name: str) -> StrategySettings | None:

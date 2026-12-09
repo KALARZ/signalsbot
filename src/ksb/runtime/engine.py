@@ -31,6 +31,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
@@ -62,6 +63,9 @@ from ksb.runtime.errors import LockLost, ModeChanged, StartupRefused
 from ksb.runtime.locks import ProcessLock
 from ksb.runtime.pipeline import SignalPipeline
 
+if TYPE_CHECKING:  # pandas and numpy: loaded by the engine only (factory.build_engine)
+    from ksb.runtime.strategies import StrategyRunner
+
 ACTOR = "engine"
 HUNDRED = Decimal(100)
 ORDER_STEPS = frozenset({"signals", "orders", "commands"})  # the books may be behind
@@ -85,6 +89,7 @@ class EngineService:
         lock: ProcessLock,
         clock: Clock,
         paper_capital: Decimal | None = None,
+        strategies: StrategyRunner | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -101,6 +106,7 @@ class EngineService:
         self.mode = engine.mode
         self.venue = engine.venue
         self.paper_capital = paper_capital
+        self.strategies = strategies
         self.fee_rate = settings.sizing.fee_rate_pct / HUNDRED
         self.stop_slippage = settings.sizing.stop_slippage_pct / HUNDRED
         self.log = get_logger("engine")
@@ -155,6 +161,8 @@ class EngineService:
         missing = self.rules.missing(self.settings.symbols)
         if missing:
             raise StartupRefused("simboli non quotati sull'exchange: " + ", ".join(missing))
+        if self.strategies is not None:
+            self.strategies.check()
         if self.paper_capital is not None:
             self._fund_paper(self.paper_capital)
         interrupted = self.commands.recover()
@@ -194,6 +202,8 @@ class EngineService:
                 f"modalità cambiata da Telegram: {self.mode.value} → "
                 f"{self.commands.switched_to.value}"
             )
+        if self.strategies is not None:
+            self._step("strategies", self.strategies.run)
         self._step("signals", self._signals)
         if self.pipeline.reconcile_needed or self.commands.reconcile_needed:
             self.pipeline.reconcile_needed = False

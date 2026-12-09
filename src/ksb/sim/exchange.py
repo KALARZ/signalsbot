@@ -21,16 +21,18 @@ import itertools
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, TypeVar
 
-from ksb.core.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from ksb.core.enums import OrderSide, OrderStatus, OrderType, Timeframe, TimeInForce
 from ksb.core.numbers import is_multiple_of
 from ksb.core.timeutil import Clock
 from ksb.execution.adapters.base import (
+    MAX_CANDLES,
     Balance,
     BrokerAdapter,
+    Candle,
     ExchangeError,
     ExecutedTrade,
     OcoRequest,
@@ -103,6 +105,7 @@ class SimExchange(BrokerAdapter):
             str, Decimal
         ] = {}  # max base per resting fill; absent = unlimited
         self.stop_slippage: dict[str, Decimal] = {}  # stop-market fills this fraction below the bid
+        self.candles: dict[tuple[str, Timeframe], list[Candle]] = {}
         self.calls: list[str] = []
         self._faults: dict[str, deque[_Fault]] = defaultdict(deque)
         self._hide_next: deque[int] = deque()
@@ -122,6 +125,10 @@ class SimExchange(BrokerAdapter):
     def set_balance(self, asset: str, free: Decimal) -> None:
         self.free[asset] = free
 
+    def set_candles(self, symbol: str, timeframe: Timeframe, candles: Sequence[Candle]) -> None:
+        """The bars ``fetch_candles`` serves: only those closed by the clock's time are returned."""
+        self.candles[(symbol, timeframe)] = sorted(candles, key=lambda c: c.open_time)
+
     def set_quote(self, symbol: str, bid: Decimal, ask: Decimal | None = None) -> None:
         """Move the market. Resting stops and take-profits react immediately."""
         self.quotes[symbol] = (bid, ask if ask is not None else bid)
@@ -135,7 +142,7 @@ class SimExchange(BrokerAdapter):
         With ``after=True`` the operation takes effect first: the order exists
         but the caller never learns it (lost response).
         Operations: place, oco, fetch, cancel, cancel_list, open_orders, trades,
-        quote, balances, rules.
+        quote, balances, rules, candles.
         """
         self._faults[operation].append(_Fault(error, after, times))
 
@@ -182,6 +189,24 @@ class SimExchange(BrokerAdapter):
             return Quote(symbol=symbol, bid=bid, ask=ask, ts=self.clock.now())
 
         return self._run("quote", action)
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start: datetime | None = None,
+        limit: int = MAX_CANDLES,
+    ) -> list[Candle]:
+        def action() -> list[Candle]:
+            closed_by = self.clock.now() - timedelta(seconds=timeframe.seconds)
+            series = self.candles.get((symbol, timeframe), [])
+            bars = [c for c in series if c.open_time <= closed_by]
+            if start is not None:
+                return [c for c in bars if c.open_time >= start][:limit]
+            return bars[-limit:]
+
+        return self._run("candles", action)
 
     def fetch_balances(self) -> dict[str, Balance]:
         def action() -> dict[str, Balance]:

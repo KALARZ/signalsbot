@@ -15,7 +15,15 @@ from typing import Any
 import pytest
 import requests
 
-from ksb.core.enums import Mode, OrderRole, OrderSide, OrderStatus, OrderType, TimeInForce
+from ksb.core.enums import (
+    Mode,
+    OrderRole,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Timeframe,
+    TimeInForce,
+)
 from ksb.core.ids import client_order_id, new_ulid, order_list_id
 from ksb.execution.adapters.base import (
     ExchangeError,
@@ -693,3 +701,60 @@ def test_a_symbol_not_open_to_spot_trading_is_not_tradeable(
     binance.answer("GET", "/api/v3/exchangeInfo", {"symbols": [info]})
 
     assert not adapter.load_rules(["BTC/USDC"])["BTC/USDC"].trading
+
+
+def _kline(open_ms: int, close: str) -> list[Any]:
+    return [open_ms, "100.0", "101.5", "99.5", close, "12.5", open_ms + 3_599_999, "1250", 42]
+
+
+HOUR_MS = 3_600_000
+OPEN_8 = int(datetime(2026, 12, 3, 8, tzinfo=UTC).timestamp() * 1000)  # the clock: 08:00:05
+
+
+def test_candles_are_closed_bars_oldest_first(
+    binance: FakeBinance, adapter: BinanceAdapter
+) -> None:
+    bars = [_kline(OPEN_8 - 2 * HOUR_MS, "100.5"), _kline(OPEN_8 - HOUR_MS, "101")]
+    binance.answer("GET", "/api/v3/klines", [*bars, _kline(OPEN_8, "101.2")])  # last: still open
+
+    candles = adapter.fetch_candles("BTC/USDC", Timeframe.H1, limit=3)
+
+    assert [c.open_time for c in candles] == [
+        datetime(2026, 12, 3, 6, tzinfo=UTC),
+        datetime(2026, 12, 3, 7, tzinfo=UTC),
+    ]
+    first = candles[0]
+    assert (first.open, first.high, first.low, first.close, first.volume) == (
+        D("100.0"),
+        D("101.5"),
+        D("99.5"),
+        D("100.5"),
+        D("12.5"),
+    )
+    assert binance.last("GET", "/api/v3/klines").params == {
+        "symbol": "BTCUSDC",
+        "interval": "1h",
+        "limit": "3",
+    }
+
+
+def test_candles_from_a_start_time(binance: FakeBinance, adapter: BinanceAdapter) -> None:
+    binance.answer("GET", "/api/v3/klines", [])
+
+    assert (
+        adapter.fetch_candles("ETH/USDC", Timeframe.D1, start=datetime(2024, 1, 1, tzinfo=UTC))
+        == []
+    )
+    params = binance.last("GET", "/api/v3/klines").params
+    assert params["startTime"] == "1704067200000"
+    assert params["limit"] == "1000"
+
+
+@pytest.mark.parametrize("answer", [[["not", "a", "kline"]], {"code": 0}])
+def test_unreadable_candles_are_a_failed_read(
+    binance: FakeBinance, adapter: BinanceAdapter, answer: Any
+) -> None:
+    binance.answer("GET", "/api/v3/klines", answer)
+
+    with pytest.raises(ExchangeUnavailable):
+        adapter.fetch_candles("BTC/USDC", Timeframe.H4)
