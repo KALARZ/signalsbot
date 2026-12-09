@@ -210,18 +210,20 @@ class BinanceAdapter(BrokerAdapter):
         clock: Clock,
         timeout_seconds: float = TIMEOUT_SECONDS,
         client: Any | None = None,
+        testnet: bool = False,
     ) -> BinanceAdapter:
-        """Rules and prices of the real exchange, without keys (paper trading)."""
+        """Rules and prices without keys: of the real exchange (paper trading), or of the
+        testnet with ``testnet``."""
         adapter = cls(
             api_key=None,
             api_secret=None,
-            testnet=False,
+            testnet=testnet,
             quote_asset=quote_asset,
             clock=clock,
             timeout_seconds=timeout_seconds,
             client=client,
         )
-        if client is None:
+        if client is None and not testnet:
             adapter._client.urls["api"]["public"] = MARKET_DATA_URL
         return adapter
 

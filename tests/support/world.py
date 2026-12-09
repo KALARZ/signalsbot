@@ -37,6 +37,7 @@ from ksb.execution.engine import ExecutionEngine
 from ksb.execution.health import ExchangeHealth, MonitoredAdapter, RulesBook
 from ksb.execution.orders import OrderDesk
 from ksb.risk.manager import MarketView, RiskManager
+from ksb.runtime.commands import CommandExecutor
 from ksb.runtime.pipeline import SignalPipeline
 from ksb.sim.exchange import SimExchange
 from ksb.validation.validator import SignalValidator
@@ -61,6 +62,7 @@ class World:
     validator: SignalValidator
     risk: RiskManager
     pipeline: SignalPipeline
+    commands: CommandExecutor
 
     @classmethod
     def build(cls, sql_engine: Engine, **settings_overrides: Any) -> World:
@@ -95,6 +97,13 @@ class World:
             adapter=adapter,
             clock=clock,
         )
+        commands = CommandExecutor(
+            db=db,
+            engine=engine,
+            settings=settings,
+            clock=clock,
+            check_mode=lambda _mode: None,  # tests replace it to refuse a mode
+        )
         with db.transaction() as s:
             s.add(
                 CapitalEvent(
@@ -119,6 +128,7 @@ class World:
             validator,
             risk,
             pipeline,
+            commands,
         )
 
     # ------------------------------------------------------------------ setup helpers

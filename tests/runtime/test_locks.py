@@ -40,8 +40,9 @@ def test_each_database_gets_its_kind_of_lock(tmp_path: Path) -> None:
     assert isinstance(lock_for(create_engine("sqlite://"), "engine"), LocalLock)
     pg = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/db")  # never connected
     assert isinstance(lock_for(pg, "guardian"), AdvisoryLock)
+    assert isinstance(lock_for(pg, "telegram"), AdvisoryLock)
     with pytest.raises(ValueError):
-        lock_for(pg, "telegram")
+        lock_for(pg, "api")  # not one of the processes that take a lock
 
 
 @pytest.fixture

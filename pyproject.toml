@@ -17,6 +17,7 @@ dependencies = [
     "httpx>=0.27",
     "PyYAML>=6.0",
     "structlog>=24.1",
+    "python-telegram-bot>=21.6,<23",
 ]
 
 [project.scripts]

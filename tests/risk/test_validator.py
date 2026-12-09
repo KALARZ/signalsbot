@@ -11,6 +11,11 @@ import pytest
 from ksb.config.settings import SourceSettings, StrategySettings
 from ksb.db.models import SignalRecord
 from ksb.execution.adapters.base import Quote
+from ksb.validation.strategies import (
+    set_strategy_enabled,
+    strategy_enabled,
+    strategy_overrides,
+)
 from ksb.validation.validator import SignalValidator, Verdict
 from tests.support import factories
 from tests.support.factories import BTC, rules
@@ -172,3 +177,33 @@ def test_without_a_price_the_signal_waits_for_the_next_pass(world: World) -> Non
     verdict = _check(world, world.store_signal(), quote=None)
 
     assert (verdict.valid, verdict.retry) == (False, True)
+
+
+# ---------------------------------------------------------------------- /strategies
+
+
+def test_a_strategy_switched_off_from_telegram_stops_entries_but_not_closes(
+    world: World,
+) -> None:
+    with world.db.transaction() as s:
+        set_strategy_enabled(s, world.settings, "trend", False, actor="telegram:1")
+
+    entry = _check(world, world.store_signal())
+    close = _check(world, world.store_signal(action="close"), quote=None)
+
+    assert (entry.valid, entry.code) == (False, "strategy_disabled")
+    assert close.valid
+
+
+def test_a_strategy_off_in_the_file_can_be_switched_on_and_back(world: World) -> None:
+    settings = factories.settings(strategies={"trend": StrategySettings(enabled=False)})
+    with world.db.transaction() as s:
+        set_strategy_enabled(s, settings, "trend", True, actor="telegram:1")
+        assert strategy_enabled(s, settings, "trend")
+        set_strategy_enabled(s, settings, "trend", False, actor="telegram:1")
+        assert strategy_overrides(s) == {}  # back to the file: nothing stored
+
+
+def test_telegram_cannot_create_a_strategy(world: World) -> None:
+    with world.db.transaction() as s, pytest.raises(ValueError, match="not configured"):
+        set_strategy_enabled(s, world.settings, "momentum", True, actor="telegram:1")

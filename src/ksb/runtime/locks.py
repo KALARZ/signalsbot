@@ -1,4 +1,4 @@
-"""One engine, and one guardian, per database.
+"""One engine, one guardian and one Telegram bot per database.
 
 Two engines on the same database would both send orders: the unique index
 stops a second position on a slot, but not a second stop or a second exit. The
@@ -25,7 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Advisory lock keys: (namespace, process). Two int4 keys show up in pg_locks as
 # classid / objid with objsubid = 2.
 NAMESPACE = 0x4B5342  # "KSB"
-KEYS = {"engine": 1, "guardian": 2}
+KEYS = {"engine": 1, "guardian": 2, "telegram": 3}
 
 
 class ProcessLock(Protocol):
@@ -165,7 +165,7 @@ class LocalLock:
 
 
 def lock_for(engine: Engine, name: str) -> ProcessLock:
-    """The lock for ``name`` ("engine" or "guardian") on this database."""
+    """The lock for ``name`` ("engine", "guardian" or "telegram") on this database."""
     if name not in KEYS:
         raise ValueError(f"unknown process: {name}")
     url = engine.url

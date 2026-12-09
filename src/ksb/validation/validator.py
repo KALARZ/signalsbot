@@ -3,8 +3,9 @@
 Checks in order; the first that fails rejects the signal with its reason:
 
 1. schema: enforced at ingestion; the stored row is rebuilt into a ``Signal``;
-2. enablement: source on, strategy configured, on and accepting that source,
-   symbol in the basket (and in the strategy's list) and tradeable, timeframe on;
+2. enablement: source on, strategy configured, on (the file, or /strategies) and
+   accepting that source, symbol in the basket (and in the strategy's list) and
+   tradeable, timeframe on;
 3. freshness: not older than its source allows, not expired, not from the future;
 4. duplicates: no signal with the same content (fingerprint) within one bar.
    Exact repeats are stopped at ingestion by a unique key, a second position on
@@ -38,6 +39,7 @@ from ksb.db.models import SignalRecord
 from ksb.execution.adapters.base import Quote
 from ksb.execution.health import RulesBook
 from ksb.observability import messages
+from ksb.validation.strategies import strategy_enabled
 
 HUNDRED = Decimal(100)
 FUTURE_TOLERANCE = timedelta(seconds=5)
@@ -72,14 +74,14 @@ class SignalValidator:
         except ValidationError:
             return _reject("schema", "formato del segnale non valido")
         verdict = (
-            self._enablement(signal)
+            self._enablement(s, signal)
             or self._freshness(signal)
             or self._duplicate(s, record, signal)
             or self._prices(signal, quote)
         )
         return verdict or ACCEPTED
 
-    def _enablement(self, signal: Signal) -> Verdict | None:
+    def _enablement(self, s: Session, signal: Signal) -> Verdict | None:
         source = self.settings.sources.get(signal.source)
         if source is None or not source.enabled:
             return _reject("source_disabled", f"sorgente {signal.source} non attiva")
@@ -93,7 +95,7 @@ class SignalValidator:
             )
         if signal.action is Action.CLOSE:
             return None
-        if not strategy.enabled:
+        if not strategy_enabled(s, self.settings, signal.strategy):
             return _reject("strategy_disabled", f"strategia {signal.strategy} disattivata")
         basket = strategy.symbols or self.settings.symbols
         if signal.symbol not in self.settings.symbols or signal.symbol not in basket:

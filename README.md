@@ -12,8 +12,8 @@ Priorità, in quest'ordine: **sicurezza del capitale > correttezza dell'esecuzio
 | Fase | Contenuto | Stato |
 |---|---|---|
 | 1 | Architettura, schema del database, formato del segnale | completata |
-| 2 | Ingestion, Validator, Risk Manager, Execution Engine con adapter Binance testnet, guardian (kill switch) | da chiudere: manca la [prova sul testnet](#prova-sul-testnet) |
-| 3 | Bot Telegram | da fare |
+| 2 | Ingestion, Validator, Risk Manager, Execution Engine con adapter Binance testnet, guardian (kill switch) | completata ([prova sul testnet](#prova-sul-testnet): 27 controlli superati) |
+| 3 | [Bot Telegram](#bot-telegram): comandi, conferme, notifiche, report giornaliero | in revisione |
 | 4 | Strategie, backtest walk-forward, report di performance | da fare |
 | 5 | Docker, setup del VPS, checklist prima del live | da fare |
 
@@ -67,14 +67,15 @@ produzione passeranno a un file cifrato, da sbloccare con `ksb unlock` dopo ogni
 
 ## Prova sul testnet
 
-Verifica che l'adapter Binance interpreti bene le risposte e gli errori veri dell'exchange: **senza
-questa prova la Fase 2 non è chiusa**. Va lanciata dal VPS o dal tuo PC, perché dall'ambiente cloud
-in cui lavoro Binance risponde con l'errore 451 (accesso negato da quella regione).
+Verifica che l'adapter Binance interpreti bene le risposte e gli errori veri dell'exchange. Superata
+alla chiusura della Fase 2; va ripetuta dopo ogni modifica all'adapter e prima del live. Va lanciata
+dal VPS o dal tuo PC, perché dall'ambiente cloud in cui lavoro Binance risponde con l'errore 451
+(accesso negato da quella regione).
 
 1. Vai su <https://testnet.binance.vision>, accedi con GitHub e crea una chiave con
    "Generate HMAC_SHA256 Key". Copia subito API key e secret: il secret si vede una volta sola. Il
    testnet usa fondi finti e queste chiavi non danno accesso al tuo conto vero.
-2. Installa il progetto come sopra e passa al branch della fase: `git checkout fase-2-core`.
+2. Installa il progetto come sopra.
 3. Metti le due chiavi in `.env` (`KSB_BINANCE_TESTNET_API_KEY` e `KSB_BINANCE_TESTNET_API_SECRET`),
    caricalo e lancia lo script:
 
@@ -97,8 +98,8 @@ finestra), rivende quello che ha comprato e alla fine cancella qualsiasi ordine 
 `--config` controlla anche che i simboli del paniere siano quotati sul testnet. Opzioni:
 `--symbol` (predefinito `BTC/USDT`) e `--notional` (predefinito 20).
 
-**Alla fine incolla in chat tutto l'output**, compreso il riepilogo finale. Codice d'uscita: 0 tutti
-i controlli passati, 1 almeno un controllo fallito, 2 chiavi mancanti.
+Se un controllo fallisce, incolla in chat tutto l'output, compreso il riepilogo finale. Codice
+d'uscita: 0 tutti i controlli passati, 1 almeno un controllo fallito, 2 chiavi mancanti.
 
 ## Uso da terminale
 
@@ -112,6 +113,7 @@ qualcosa: configurazione, comando o stato).
 | `ksb engine` | avvia l'engine: segnali, ordini, protezioni, riconciliazione |
 | `ksb guardian` | avvia il guardian: kill switch e watchdog |
 | `ksb api` | avvia i webhook; parte solo con `api.enabled: true` |
+| `ksb telegram` | avvia il bot Telegram (vedi [Bot Telegram](#bot-telegram)) |
 | `ksb status` | modalità, blocchi, processi attivi, capitale, equity, posizioni |
 | `ksb mode paper` / `ksb mode testnet` | cambia modalità, con l'engine fermo e niente di aperto; live è rifiutato fino alla Fase 5 |
 | `ksb capital show` | capitale del bot nella modalità corrente |
@@ -119,9 +121,9 @@ qualcosa: configurazione, comando o stato).
 | `ksb signal inject buy SIMBOLO --strategy NOME --price P --stop S` | segnale manuale: passa da Validator e Risk Manager come tutti gli altri e aspetta l'esito |
 | `ksb signal inject close SIMBOLO --strategy NOME` | chiude la posizione di quella strategia su quel simbolo |
 
-Engine, guardian e api girano finché non li fermi con Ctrl-C (o SIGTERM), ognuno nel suo terminale.
-Seguono da soli la modalità salvata nel database: dopo un `ksb mode` il guardian si adegua senza
-riavvio.
+Engine, guardian, api e telegram girano finché non li fermi con Ctrl-C (o SIGTERM), ognuno nel suo
+terminale. Seguono da soli la modalità salvata nel database: dopo un `ksb mode` il guardian si
+adegua senza riavvio.
 
 Esempio in paper, con le impostazioni di esempio (strategia `manual`):
 
@@ -156,6 +158,76 @@ dell'engine, preso da `paper.initial_balance`.
 
 Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso usa un file di
 configurazione con `quote_asset: USDT` e simboli in USDT.
+
+## Bot Telegram
+
+Il bot è il pannello di controllo: comandi, conferme con pulsanti e notifiche. È un processo a sé
+(`ksb telegram`), accanto a engine e guardian, e **non ha le chiavi dell'exchange**: legge dal
+database e affida all'engine tutto ciò che tocca gli ordini.
+
+### Creazione e accesso
+
+1. In Telegram apri **@BotFather**, invia `/newbot` e scegli nome e username (deve finire in `bot`).
+   BotFather risponde con il token del bot: mettilo in `.env` come `KSB_TELEGRAM_BOT_TOKEN`. Il
+   token non va mai nel file YAML né in chat: chi lo ha può farsi passare per il tuo bot. Se
+   trapela, in BotFather usa `/revoke` e metti in `.env` quello nuovo.
+2. Trova il tuo user ID (un numero, non lo username). In `config/settings.yaml` metti per ora
+   `allowed_user_ids: [1]`, avvia `ksb telegram` e scrivi `/start` al tuo bot. Il bot non risponde,
+   ma nel terminale compare una riga `telegram_update_ignored` con `"user_id": 123456789`: quel
+   numero è il tuo ID.
+3. Scrivi il tuo ID in `allowed_user_ids` (es. `[123456789]`) e riavvia `ksb telegram`: ora `/start`
+   risponde con l'elenco dei comandi.
+
+Il bot risponde solo in chat privata e solo agli ID in elenco. Tutti gli altri, gruppi compresi,
+non ricevono risposta e finiscono nei log (al massimo una riga al minuto per mittente).
+
+### Comandi
+
+| Comando | Cosa fa | Conferma |
+|---|---|---|
+| `/status` | modalità, blocchi degli ingressi, processi, exchange, equity | no |
+| `/balance` | capitale del bot e saldi del conto | no |
+| `/positions` | posizioni aperte, con il PnL al prezzo attuale | no |
+| `/orders` | ordini aperti, con il numero da usare in `/cancel` | no |
+| `/pnl [oggi\|settimana\|mese]` | PnL realizzato e variazione dell'equity, versamenti esclusi | no |
+| `/strategies` | strategie, con un pulsante per accenderle o spegnerle | per accendere; spegnere è immediato |
+| `/risk` · `/risk CHIAVE VALORE` | limiti di rischio in vigore; cambio di un limite, mai oltre il tetto del file | sì |
+| `/pause` | ferma subito i nuovi ingressi | no |
+| `/resume` | toglie pausa, kill switch o blocco per drawdown | sì; due per il drawdown |
+| `/cancel NUMERO` | annulla un ordine d'ingresso; stop e target no | no, l'engine ricontrolla |
+| `/close SIMBOLO` | vende a mercato le posizioni su quel simbolo (`BTC`, `btc`, `BTC/USDC`) | sì |
+| `/closeall` | vende a mercato tutte le posizioni; non mette in pausa | sì |
+| `/mode paper\|testnet` | cambia modalità, se non c'è nulla di aperto; live rifiutato fino alla Fase 5 | no |
+| `/backtest` | arriva con la Fase 4 | |
+
+- **Conferme**: due pulsanti sotto la domanda, validi 60 secondi e solo per chi ha dato il comando.
+  Un secondo tocco non fa nulla.
+- **Comandi in ritardo**: un comando che arriva al bot con più di 60 secondi di ritardo (bot fermo,
+  rete assente) viene ignorato, tranne `/pause`. Un tocco vecchio non deve agire.
+- **Esecuzione**: chiusure, annullamenti, cambio di modalità e `/resume` del kill switch li esegue
+  l'engine, l'unico con le chiavi. Il bot li mette in coda e ti scrive l'esito. Se l'engine non li
+  prende entro 60 secondi scadono senza effetti: un `/closeall` rimasto in coda non parte un'ora
+  dopo.
+- **Uscite**: sempre consentite, anche in pausa o con il kill switch.
+- **`/resume`**: quando toglie il kill switch o il blocco per drawdown, i limiti di perdita ancora
+  superati ripartono dall'equity del momento, altrimenti scatterebbero di nuovo al controllo
+  successivo.
+
+### Notifiche
+
+Il bot ti scrive quando:
+
+- arriva un segnale, viene scartato o va in errore;
+- un ordine viene eseguito, o rifiutato;
+- scatta uno stop o un target, o una posizione si chiude;
+- engine, exchange o riconciliazione hanno problemi;
+- scatta il kill switch.
+
+Ogni mattina manda anche il **report giornaliero** (`telegram.daily_report_time`, predefinito 08:00
+ora italiana; `null` per non riceverlo). Più messaggi ravvicinati arrivano come un unico messaggio;
+avvisi ed errori partono subito. Se il bot è fermo o Telegram non risponde, le notifiche aspettano
+nel database e partono appena possibile. Se il bot tace per più di 2 minuti, il guardian ti avvisa
+direttamente: i suoi allarmi non passano dal bot.
 
 ## Sviluppo
 

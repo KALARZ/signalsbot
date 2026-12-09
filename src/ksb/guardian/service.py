@@ -147,6 +147,7 @@ class Guardian:
         self.started_at = clock.now()
         self._snapshot = Every(self.cfg.snapshot_seconds)
         self._engine_silent = False
+        self._bot_silent = False
         self._db_down_since: datetime | None = None
         self._db_alerted = False
         self._blind_since: datetime | None = None
@@ -189,6 +190,7 @@ class Guardian:
                 blocked = not state.entries_allowed(now)
                 beat(s, ACTOR, status="running", started_at=self.started_at, now=now)
                 engine_beat = last_beat(s, "engine")
+                bot_beat = last_beat(s, "telegram")
                 limits = current_limits(s, self.settings)
                 symbols = self._held_symbols(s)
         except DATABASE_DOWN:
@@ -198,6 +200,8 @@ class Guardian:
         if mode is not self.mode:
             raise ModeChanged(f"modalità cambiata da {self.mode.value} a {mode.value}")
         self._watch_engine(now, engine_beat)
+        if self.settings.telegram.allowed_user_ids:  # the bot is part of the system
+            self._watch_bot(now, bot_beat)
         halted = False
         try:
             halted = self._check_losses(now, symbols, limits)
@@ -227,6 +231,9 @@ class Guardian:
             return False
         try:
             with self.db.transaction() as s:
+                # The state row first: a /resume committed meanwhile is seen with its reset
+                # snapshot, instead of being undone by a check made on the data before it.
+                system_state(s, for_update=True)
                 valuation = value_portfolio(
                     s,
                     self.mode,
@@ -236,10 +243,13 @@ class Guardian:
                     venue=self.venue_name,
                 )
                 check = check_losses(s, self.mode, now, valuation, limits)
-                if self._snapshot.due(now):
+                halts = apply_breaches(s, now, check, actor=ACTOR)
+                # A block is always recorded with the equity that caused it: when it ends,
+                # the window starts from that equity, not from one before the loss, which
+                # would block again at once for a whole new period.
+                if halts or self._snapshot.due(now):
                     write_snapshot(s, self.mode, now, valuation, check, source=ACTOR)
                     self._snapshot.done(now)
-                halts = apply_breaches(s, now, check, actor=ACTOR)
                 for halt in halts:
                     record_event(
                         s,
@@ -312,6 +322,20 @@ class Guardian:
         elif self._engine_silent:
             self._engine_silent = False
             self._alarm(Priority.INFO, messages.engine_back(self.mode), kind="watchdog")
+
+    def _watch_bot(self, now: datetime, last: datetime | None) -> None:
+        """The Telegram bot is silent: commands and notifications are not getting through."""
+        reference = last or self.started_at
+        silent_for = int((now - reference).total_seconds())
+        if silent_for >= self.cfg.telegram_heartbeat_timeout_seconds:
+            if not self._bot_silent:
+                self._bot_silent = True
+                self._alarm(
+                    Priority.WARNING, messages.bot_silent(self.mode, silent_for), kind="watchdog"
+                )
+        elif self._bot_silent:
+            self._bot_silent = False
+            self._alarm(Priority.INFO, messages.bot_back(self.mode), kind="watchdog")
 
     def _database_down(self, now: datetime) -> None:
         if self._db_down_since is None:

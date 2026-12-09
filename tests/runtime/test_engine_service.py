@@ -10,12 +10,27 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from ksb.core.enums import Mode, OrderStatus, PositionStatus, Priority, SignalStatus
-from ksb.db.models import CapitalEvent, EquitySnapshot, Heartbeat, Order, Position
+from ksb.core.enums import (
+    CommandName,
+    Mode,
+    OrderStatus,
+    PositionStatus,
+    Priority,
+    SignalStatus,
+)
+from ksb.db.models import (
+    CapitalEvent,
+    Command,
+    EquitySnapshot,
+    Heartbeat,
+    Order,
+    Position,
+    SignalRecord,
+)
 from ksb.db.session import system_state
 from ksb.execution.adapters.base import ExchangeUnavailable
 from ksb.execution.reconcile import Reconciler
@@ -48,6 +63,7 @@ def _service(world: World, **kwargs: Any) -> EngineService:
         "settings": world.settings,
         "engine": world.engine,
         "pipeline": world.pipeline,
+        "commands": world.commands,
         "reconciler": Reconciler(world.engine),
         "rules": world.rules,
         "health": world.health,
@@ -360,3 +376,45 @@ def test_the_loop_runs_until_stopped(world: World) -> None:
     assert world.exchange.count("place") >= 1  # the signal went through the real loop
     assert _heartbeat(world).status == "stopped"
     assert not service.lock.held()
+
+
+# ---------------------------------------------------------------------- commands
+
+
+def test_a_mode_command_stops_the_engine_to_rebuild_it(world: World) -> None:
+    service = _started(world)
+    with world.db.transaction() as s:
+        s.add(
+            Command(
+                user_id=1,
+                chat_id=1,
+                name=CommandName.MODE.value,
+                args={"target": "testnet"},
+                expires_at=world.clock.now() + timedelta(seconds=60),
+            )
+        )
+
+    with pytest.raises(ModeChanged, match="paper → testnet"):
+        _pass(world, service)
+
+
+def test_commands_run_before_the_signals(world: World) -> None:
+    service = _started(world)
+    world.open_position()
+    with world.db.transaction() as s:
+        for record in s.scalars(select(SignalRecord)):  # the entry's signal: already acted on
+            record.status = SignalStatus.PROCESSED
+        s.add(
+            Command(
+                user_id=1,
+                chat_id=1,
+                name=CommandName.CLOSE_ALL.value,
+                expires_at=world.clock.now() + timedelta(seconds=60),
+            )
+        )
+    signal_id = world.store_signal(symbol=BTC, action="close")
+
+    _pass(world, service)
+
+    record = world.signal_record(signal_id)
+    assert record.status is SignalStatus.REJECTED  # the position was already closed

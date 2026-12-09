@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ksb.core.enums import Action, Mode, Timeframe
-from ksb.db.models import SignalRecord
+from ksb.db.models import Notification, SignalRecord
 from ksb.db.session import Database
 from ksb.ingestion import tradingview
 from ksb.ingestion.auth import Unauthorized, secret_matches, signature_matches
@@ -142,6 +142,9 @@ def test_a_signal_is_stored_once_and_the_copy_is_a_duplicate(db: Database) -> No
     assert (first.duplicate, again.duplicate) == (False, True)
     assert again.record_id == first.record_id
     assert [r.mode for r in _records(db)] == [Mode.PAPER]
+    with db.transaction() as s:  # the phone hears of it once, from the stored copy
+        notes = list(s.scalars(select(Notification.body)))
+    assert notes == ["PAPER · 📩 Segnale: Acquisto BTC/USDC (trend, 4h) da internal"]
 
 
 def test_an_integrity_error_that_is_not_a_duplicate_is_not_hidden(

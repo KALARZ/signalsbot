@@ -102,7 +102,7 @@ Le altre tabelle (`system_state`, `equity_snapshots`, `capital_events`, `notific
 | `equity_snapshots` | equity ogni 5 minuti, calcolata dall'engine e, separatamente, dal guardian | indice su (mode, ts) |
 | `capital_events` | depositi, prelievi, cambi del capitale assegnato | così non vengono scambiati per PnL |
 | `system_state` | una sola riga: modalità, pausa, kill switch (`halted_until`), blocco per drawdown (`locked`) | `CHECK (id = 1)`; versione |
-| `commands` | comandi da Telegram, eseguiti dall'engine o dal guardian | scadenza obbligatoria (`expires_at`); token di conferma UNIQUE |
+| `commands` | comandi da Telegram con la loro conferma: eseguiti dall'engine (ordini, modalità, /resume) o dal bot stesso (fine della pausa, limiti, strategie) | scadenza obbligatoria (`expires_at`); token di conferma UNIQUE |
 | `notifications` | coda dei messaggi Telegram (outbox), con retry | indice su stato e data |
 | `events` | registro append-only dei cambi di stato: chi, cosa, quando | indici per data e per entità |
 | `heartbeats` | ultimo segno di vita di ogni processo | una riga per componente |

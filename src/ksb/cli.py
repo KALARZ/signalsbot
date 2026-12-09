@@ -2,6 +2,7 @@
 
     ksb db init                        create the tables (the mode starts as paper)
     ksb engine | guardian | api        run a process until SIGTERM or Ctrl-C
+    ksb telegram                       the Telegram bot, until SIGTERM or Ctrl-C
     ksb mode paper|testnet             change the mode (engine stopped, nothing open)
     ksb capital show | deposit N | withdraw N
     ksb signal inject buy|close SYMBOL --strategy NAME [...]
@@ -22,6 +23,7 @@ again from scratch: wait for the lock, startup checks, reconciliation.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import re
 import signal
@@ -41,7 +43,7 @@ from ksb.execution.adapters.base import ExchangeError
 from ksb.guardian.service import DirectAlerts
 from ksb.observability import messages
 from ksb.observability.logging import configure_logging, get_logger
-from ksb.runtime import admin, factory
+from ksb.runtime import admin, factory, modes
 from ksb.runtime.errors import LockLost, ModeChanged, StartupRefused
 from ksb.runtime.locks import lock_for
 
@@ -202,6 +204,25 @@ def cmd_api(args: argparse.Namespace, secrets: Secrets) -> int:
     return EXIT_OK
 
 
+def cmd_telegram(args: argparse.Namespace, secrets: Secrets) -> int:
+    settings = read_settings(args)
+    db = factory.open_database(secrets)
+    bot = factory.build_telegram(db=db, settings=settings, secrets=secrets, clock=SystemClock())
+    try:
+        factory.read_mode(db)
+    except DATABASE_DOWN:
+        log.warning("database_unavailable", process="telegram")  # the bot waits for it
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, bot.stop)
+        await bot.run()
+
+    asyncio.run(run())
+    return EXIT_OK
+
+
 # ====================================================================== operator
 
 
@@ -215,7 +236,7 @@ def cmd_db_init(args: argparse.Namespace, secrets: Secrets) -> int:
 def cmd_mode(args: argparse.Namespace, secrets: Secrets) -> int:
     target = Mode(args.target)
     if target is Mode.LIVE:
-        raise admin.Refused(factory.LIVE_REFUSED)
+        raise admin.Refused(modes.LIVE_REFUSED)
     db = factory.open_database(secrets)
     lock = lock_for(db.engine, "engine")
     if not lock.acquire():
@@ -372,20 +393,14 @@ def cmd_status(args: argparse.Namespace, secrets: Secrets) -> int:
     print_capital(info.capital, asset, recent=False)
     print(f"Posizioni aperte: {len(info.positions)} · ordini non conclusi: {info.open_orders}")
     for p in info.positions:
-        entry = "-" if p.avg_entry_price is None else price(p.avg_entry_price)
-        stop = "nessuno" if p.stop_loss is None else price(p.stop_loss)
-        target = "" if p.take_profit is None else f", target {price(p.take_profit)}"
+        entry = "-" if p.avg_entry_price is None else messages.price(p.avg_entry_price)
+        stop = "nessuno" if p.stop_loss is None else messages.price(p.stop_loss)
+        target = "" if p.take_profit is None else f", target {messages.price(p.take_profit)}"
         print(
             f"  {p.symbol} ({p.strategy}) {p.status}: {messages.num(p.quantity)} "
             f"a {entry}, stop {stop}{target}"
         )
     return EXIT_OK
-
-
-def price(value: Decimal) -> str:
-    """A price with the decimals that matter: 46.323,53 · 2,4512 · 0,00001234."""
-    places = 2 if value >= 100 else 4 if value >= 1 else 8
-    return messages.num(value, places)
 
 
 def print_capital(view: admin.CapitalView, asset: str, *, recent: bool = True) -> None:
@@ -448,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("engine", help="avvia l'engine").set_defaults(handler=cmd_engine)
     commands.add_parser("guardian", help="avvia il guardian").set_defaults(handler=cmd_guardian)
     commands.add_parser("api", help="avvia l'API dei webhook").set_defaults(handler=cmd_api)
+    commands.add_parser("telegram", help="avvia il bot Telegram").set_defaults(handler=cmd_telegram)
 
     mode = commands.add_parser("mode", help="cambia modalità (engine fermo, nulla di aperto)")
     mode.add_argument("target", choices=[m.value for m in Mode])

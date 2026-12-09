@@ -16,6 +16,7 @@ from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from ksb.config.settings import TelegramSettings
 from ksb.core.enums import (
     Mode,
     NotificationStatus,
@@ -23,10 +24,12 @@ from ksb.core.enums import (
     OrderSide,
     OrderStatus,
     OrderType,
+    PositionSide,
+    PositionStatus,
     Priority,
 )
 from ksb.core.ids import client_order_id
-from ksb.db.models import EquitySnapshot, Notification
+from ksb.db.models import EquitySnapshot, Notification, Position
 from ksb.db.session import system_state
 from ksb.execution.adapters.base import (
     ExchangeUnavailable,
@@ -180,6 +183,42 @@ def test_a_loss_limit_blocks_entries_cancels_pending_ones_and_alarms(world: Worl
     assert (Priority.CRITICAL, NotificationStatus.SENT, message) in _outbox(world)
 
 
+def test_a_halt_ends_after_24_hours_and_does_not_start_again_for_the_same_loss(
+    world: World,
+) -> None:
+    guardian = _guardian(world)
+    _engine_alive(world)
+    guardian.tick()  # first snapshot: 10000
+    world.clock.advance(60)
+    with world.db.transaction() as s:  # a loss of 400 (4%), between two snapshots
+        s.add(
+            Position(
+                mode=MODE,
+                venue=world.engine.venue,
+                strategy="trend",
+                symbol=BTC,
+                side=PositionSide.LONG,
+                status=PositionStatus.CLOSED,
+                realized_pnl=Decimal("-400"),
+                closed_at=world.clock.now(),
+            )
+        )
+    _engine_alive(world)
+    guardian.tick()
+    with world.db.transaction() as s:
+        until = system_state(s).halted_until
+    assert until is not None
+
+    world.clock.advance(24 * 3600 + 30)
+    _engine_alive(world)
+    guardian.tick()
+
+    with world.db.transaction() as s:
+        state = system_state(s)
+        assert state.halted_until == until  # not started again
+        assert state.entries_allowed(world.clock.now())
+
+
 def test_a_drawdown_locks_the_bot(world: World) -> None:
     world.add_snapshot(ago=timedelta(minutes=10), equity="10000", high="12000")
     _engine_alive(world)
@@ -269,6 +308,40 @@ def test_a_silent_engine_is_reported_once_and_so_is_its_return(world: World) -> 
     _pass(world, guardian, 1)
 
     assert phone.messages == [messages.engine_silent(MODE, 120), messages.engine_back(MODE)]
+
+
+def test_a_silent_telegram_bot_is_reported_directly_once_the_bot_is_configured(
+    world: World,
+) -> None:
+    settings = world.settings.model_copy(
+        update={"telegram": TelegramSettings(allowed_user_ids=[4242])}
+    )
+    phone = Phone()
+    guardian = Guardian(
+        db=world.db,
+        settings=settings,
+        mode=MODE,
+        venue_name=world.engine.venue,
+        venue=Venue(world),
+        alerts=phone,
+        lock=FakeLock(),
+        clock=world.clock,
+    )
+
+    guardian.tick()
+    for _ in range(4):
+        _engine_alive(world)
+        _pass(world, guardian, 30)
+    assert phone.messages == [messages.bot_silent(MODE, 120)]  # never seen since our start
+
+    with world.db.transaction() as s:
+        now = world.clock.now()
+        beat(s, "telegram", status="running", started_at=now, now=now)
+    _engine_alive(world)
+    _pass(world, guardian, 10)
+
+    assert phone.messages == [messages.bot_silent(MODE, 120), messages.bot_back(MODE)]
+    assert [status for _, status, _ in _outbox(world)] == [NotificationStatus.SENT] * 2
 
 
 def test_database_down_for_two_minutes_alarms_directly_and_cancels_entries(

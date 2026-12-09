@@ -92,15 +92,14 @@ flowchart LR
 ```
 
 Tutti i processi usano lo stesso pacchetto Python (`ksb`) e la stessa immagine Docker, con
-entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` (in Fase 3 `ksb telegram`). Lo
-stesso comando `ksb` offre anche le operazioni da terminale (modalità, capitale, stato: vedi il
-README).
+entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` e `ksb telegram`. Lo stesso comando
+`ksb` offre anche le operazioni da terminale (modalità, capitale, stato: vedi il README).
 
 | Processo | Contiene | Perché è separato |
 |---|---|---|
 | `engine` | Strategy Engine, Signal Validator, Risk Manager, Execution Engine, monitor degli ordini, riconciliazione, PnL | È il cuore e l'unico che invia ordini |
 | `guardian` | kill switch, watchdog, controllo dei limiti di perdita | Deve funzionare anche se l'engine è bloccato o in errore |
-| `telegram` | bot (polling), conferme, invio delle notifiche | Il pannello di controllo non deve dipendere dall'engine |
+| `telegram` | bot (polling), conferme, invio delle notifiche, report giornaliero | Il pannello di controllo non deve dipendere dall'engine; non ha le chiavi dell'exchange |
 | `api` | webhook FastAPI per TradingView e provider | È l'unico processo raggiungibile da Internet: **spento di default** |
 | `worker` | backtest lanciati con /backtest | Calcolo pesante, isolato e a bassa priorità |
 | `postgres` | database | Unica fonte di verità |
@@ -266,6 +265,12 @@ prima (stesso criterio su 7 giorni). Depositi e prelievi non contano come profit
 blocco da 24 ore scade da solo 24 ore dopo l'attivazione, quello settimanale dopo 7 giorni, e con
 /resume (che chiede conferma) puoi riprendere prima. Il blocco per drawdown (−15% dal massimo
 dell'equity) si toglie solo a mano, con doppia conferma.
+
+Quando /resume toglie un blocco, ogni limite ancora superato riparte dall'equity del momento:
+altrimenti il controllo successivo lo farebbe scattare di nuovo. Il nuovo punto di partenza è uno
+snapshot dell'equity con `source` = `reset:` seguito dai limiti ripartiti (`d` 24 ore, `w` 7
+giorni, `p` il massimo del drawdown): fa da riferimento finché la finestra non lo supera, e vale
+sia per l'engine sia per il guardian. I limiti non superati continuano a contare come prima.
 
 Parametri predefiniti:
 
@@ -481,14 +486,15 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 
 - Processo separato e minimale: dipende solo dal database, dalle API di Binance (prezzi pubblici,
   saldi e cancellazioni) e da Telegram per gli allarmi.
-- Ogni 30 secondi controlla l'heartbeat dell'engine (quello del processo telegram si aggiunge in
-  Fase 3) e calcola l'equity per conto suo, separatamente dall'engine: posizioni dal database,
-  prezzi letti direttamente dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni,
-  −15% dal massimo).
+- Ogni 30 secondi controlla gli heartbeat dell'engine e del bot Telegram e calcola l'equity per
+  conto suo, separatamente dall'engine: posizioni dal database, prezzi letti direttamente
+  dall'exchange. Poi verifica i limiti (3% su 24 ore, 6% su 7 giorni, −15% dal massimo).
 - **Se un limite viene superato** scrive nel database lo stato di blocco (`halted`, o `locked` per il
   drawdown), cancella direttamente sull'exchange ogni ordine d'ingresso `KSB-…-E-…` ancora aperto e
   manda un allarme critico. Le posizioni restano aperte con i loro stop (scelta A).
-- **Se l'engine non dà segni di vita da 2 minuti**: allarme. **Se il database non risponde da 2
+- **Se l'engine non dà segni di vita da 2 minuti**: allarme. **Se il bot Telegram tace da 2
+  minuti** (`guardian.telegram_heartbeat_timeout_seconds`): allarme diretto, perché comandi e
+  notifiche non passano; il trading non si ferma. **Se il database non risponde da 2
   minuti**: allarme diretto su Telegram e cancellazione degli ingressi (fail-closed). Anche
   all'avvio: se il database non risponde, il guardian riprova finché non torna, e dopo 2 minuti
   manda un allarme diretto.
@@ -499,27 +505,50 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 - /pause da Telegram scrive lo stato nel database: l'engine smette di aprire posizioni, e il
   guardian fa rispettare il blocco anche se l'engine è inchiodato.
 
-### 5.8 Bot Telegram (dettagli in Fase 3)
+### 5.8 Bot Telegram
 
-- Funziona in polling, quindi non serve aprire porte in ingresso. Accetta solo chat private e solo
-  gli user ID in whitelist; gli altri vengono ignorati e registrati, con un limite per non riempire
-  i log.
-- I comandi diventano righe della tabella `commands`, che l'engine esegue scrivendo l'esito. **Un
-  comando non eseguito entro 60 secondi scade**: un /closeall rimasto in coda per un'ora non deve
-  partire quando l'engine si riprende.
-- Le conferme usano pulsanti inline monouso, che scadono dopo 60 secondi e valgono solo per chi ha
-  dato il comando.
-- /mode live richiede la doppia conferma, preceduta dai controlli pre-live (§7).
-- **Il cambio di modalità è permesso solo senza posizioni né ordini aperti** nella modalità
-  corrente: niente posizioni paper orfane, né posizioni live lasciate senza gestione. Fino alla
-  Fase 3 la modalità si cambia da terminale con `ksb mode paper|testnet`, a engine fermo; il
-  guardian si adegua da solo. Con /mode sarà l'engine stesso a eseguire il comando dalla tabella
-  `commands`, con lo stesso controllo.
+Elenco dei comandi e procedura per creare il bot nel README. Qui le scelte di progetto.
+
+- **Accesso.** Polling, quindi nessuna porta aperta in ingresso. Solo chat private e solo gli user ID
+  in `telegram.allowed_user_ids`: ogni altro update viene scartato prima di qualsiasi handler e
+  registrato nei log, al massimo una volta al minuto per mittente. Senza user ID in elenco, o senza
+  token, il processo non parte.
+- **Niente chiavi dell'exchange.** Il bot legge dal database; per il PnL di /positions usa i prezzi
+  pubblici di Binance. Da solo fa soltanto ciò che non tocca l'exchange: la pausa (subito), e dopo la
+  conferma la fine della pausa, i limiti di rischio e l'accensione di una strategia. Spegnere una
+  strategia è immediato: ferma solo i suoi ingressi.
+- **Comandi per l'engine.** /close, /closeall, /cancel, /mode e il /resume che toglie kill switch o
+  blocco per drawdown diventano righe `queued` della tabella `commands`. L'engine le prende a ogni
+  passo, in ordine, e scrive l'esito, che il bot segue e manda in chat. **Un comando non preso entro
+  60 secondi scade**: un /closeall rimasto in coda per un'ora non deve partire quando l'engine si
+  riprende. Prendere un comando e farlo scadere sono aggiornamenti condizionali dello stato, quindi
+  un comando viene eseguito una volta oppure scade, mai entrambe le cose.
+- **Conferme.** Pulsanti con un token casuale monouso, validi 60 secondi e solo per chi ha dato il
+  comando. Ogni passo (confermato, in coda, preso, scaduto, annullato) è un aggiornamento
+  condizionale: due tocchi, o un tocco e la scadenza, non possono riuscire entrambi. Servono per
+  /close, /closeall, /risk, /resume e l'accensione di una strategia; il blocco per drawdown ne vuole
+  due, e così sarà /mode live (Fase 5), preceduto dai controlli pre-live (§7). /cancel e /mode tra
+  paper e testnet non chiedono conferma: l'engine ricontrolla tutto prima di eseguirli.
+- **/resume** mostra i blocchi in vigore e toglie solo quelli confermati: un blocco comparso dopo la
+  domanda resta, e va visto e confermato con un nuovo /resume. I limiti ripartono come in §5.3.
+- **Comandi in ritardo.** Un comando che arriva al bot più di 60 secondi dopo essere stato scritto
+  (bot fermo, rete assente) viene ignorato, tranne /pause.
+- **Cambio di modalità** solo senza posizioni né ordini aperti nella modalità corrente: niente
+  posizioni paper orfane, né posizioni live lasciate senza gestione. Lo esegue l'engine: controlla
+  che l'exchange della nuova modalità risponda e quoti il paniere, cambia la modalità, poi si
+  ricostruisce; il guardian si adegua da solo. Da terminale resta `ksb mode`, a engine fermo.
 - /cancel non cancella gli ordini protettivi: per togliere uno stop si chiude la posizione con
   /close.
-- Le notifiche passano dalla tabella `notifications` (outbox), che il processo telegram svuota con
-  retry. Il guardian manda gli allarmi critici anche direttamente, nel caso il processo telegram sia
-  fermo.
+- **Notifiche.** Passano dalla tabella `notifications` (outbox), che il bot svuota ogni 2 secondi,
+  dalla più vecchia, verso tutti gli utenti in elenco. Più messaggi ravvicinati partono come uno
+  solo: le notifiche informative aspettano fino a 5 secondi, avvisi e allarmi partono subito con
+  quello che è in coda. Errori di rete e 429 si ritentano con pause crescenti (fino a 5 minuti); un
+  messaggio che Telegram rifiuta per tutti gli utenti (bot bloccato) non si ritenta. Il guardian
+  manda i suoi allarmi anche direttamente, nel caso il bot sia fermo.
+- **Report giornaliero** all'ora `telegram.daily_report_time` (Europe/Rome), una volta al giorno: se
+  il bot era fermo a quell'ora, parte alla ripartenza.
+- **Un solo bot.** Il processo prende un lock come engine e guardian: un secondo `ksb telegram` sullo
+  stesso database aspetta, così non ci sono doppie risposte né doppie notifiche.
 
 ### 5.9 Log e audit trail
 
@@ -540,10 +569,10 @@ potrebbe essere partito, e segue la procedura degli ordini `unknown`.
 | Chiavi API | nessuna | chiavi testnet | reali, senza prelievo e con IP whitelist |
 
 Paper è la modalità predefinita. Sul testnet prezzi e liquidità spesso non sono realistici, quindi
-lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando diventa
-`/mode paper|testnet|live`.
+lì si collauda l'esecuzione ma non si giudicano le strategie. Da Telegram la modalità si cambia
+con `/mode paper|testnet` (§5.8).
 
-- **Live**: in Fase 2 engine, guardian e CLI lo rifiutano. Si abilita in Fase 5, insieme ai
+- **Live**: fino alla Fase 5 engine, guardian, CLI e bot lo rifiutano. Si abilita in Fase 5, insieme ai
   controlli pre-live (§7); le chiavi del conto reale non vengono mai lette prima.
 - **Testnet**: usa solo le chiavi testnet (`KSB_BINANCE_TESTNET_API_KEY` e `_SECRET`), mai quelle
   reali. Il capitale del bot si registra con `ksb capital deposit`, che non permette di assegnare
@@ -567,7 +596,10 @@ lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando divent
 - **Controlli pre-live** (proposta): prima di permettere `/mode live`, il bot verifica tramite l'API
   di Binance che la chiave **non** abbia il permesso di prelievo e **abbia** la restrizione per IP.
   Se uno dei due controlli fallisce, rifiuta il passaggio.
-- **Telegram**: whitelist di user ID, solo chat private, conferme monouso.
+- **Telegram**: whitelist di user ID, solo chat private, conferme monouso. Il token arriva solo
+  dall'ambiente e non compare nei log: le librerie (che scriverebbero l'URL, e nell'URL c'è il
+  token) loggano solo da WARNING in su, sempre filtrate. Il processo del bot non ha le chiavi
+  dell'exchange.
 - **Webhook**, se attivati: HTTPS tramite reverse proxy, secret confrontato a tempo costante,
   validazione dello schema, limiti di dimensione e di frequenza, allowlist degli IP di TradingView.
 - **PostgreSQL** raggiungibile solo dalla rete interna di Docker.
@@ -584,7 +616,10 @@ lì si collauda l'esecuzione ma non si giudicano le strategie. Il comando divent
 | VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; nessun allarme automatico, perché il monitor esterno non è previsto (§11) |
 | Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
 | Database irraggiungibile | errori di connessione | nessun ordine, perché non si può salvare prima di inviare; il guardian dà l'allarme e cancella gli ingressi |
-| Telegram irraggiungibile | errori di invio | notifiche in coda; trading e kill switch non dipendono da Telegram |
+| Telegram irraggiungibile | errori di invio | notifiche in coda, ritentate con pause crescenti; trading e kill switch non dipendono da Telegram |
+| Bot Telegram fermo | heartbeat `telegram`, controllato dal guardian | allarme diretto dal guardian; le notifiche aspettano nel database; trading e kill switch proseguono |
+| Comando arrivato in ritardo (bot fermo, rete) | data del messaggio | ignorato oltre 60 secondi, tranne /pause |
+| Engine fermo quando arriva un comando | comando non preso entro 60 secondi | il comando scade senza effetti e il bot lo dice |
 | Ingresso eseguito, stop rifiutato | errore sull'ordine protettivo | uscita immediata a mercato e allarme |
 | Segnale duplicato | `UNIQUE`, fingerprint, posizione già aperta | rifiuto, nessun ordine |
 | Segnale vecchio o prezzo già scappato | età, deriva del prezzo | rifiuto |
@@ -621,7 +656,7 @@ signalsbot/
 │   │                        pipeline dei segnali, operazioni (modalità, capitale) (F2)
 │   ├── observability/       log strutturati e redazione, audit, notifiche, heartbeat (F2)
 │   ├── security/            segreti cifrati, ksb unlock                         (F5)
-│   ├── telegram_bot/        bot di controllo                                    (F3)
+│   ├── telegram_bot/        bot di controllo: comandi, conferme, notifiche      (F3)
 │   ├── strategies/          strategie                                           (F4)
 │   └── backtest/            backtest walk-forward e report                      (F4)
 ├── tests/                   un test per modulo; support/ con exchange simulato,
@@ -667,7 +702,7 @@ Non erano nella specifica iniziale. Approvate il 3 dicembre 2026, tranne la 6:
 
 ## 13. Differenze rispetto alla versione 0.1
 
-Scelte fatte durante la Fase 2, già riportate nelle sezioni indicate:
+Scelte fatte durante le Fasi 2 e 3, già riportate nelle sezioni indicate:
 
 | | Versione 0.1 | Ora | Dove |
 |---|---|---|---|
@@ -687,11 +722,16 @@ Scelte fatte durante la Fase 2, già riportate nelle sezioni indicate:
 | 14 | Rischio aperto delle sole posizioni | anche gli ingressi in volo tengono prenotati rischio e cassa | §5.3 |
 | 15 | Provider con secret o firma HMAC | sempre firma HMAC-SHA256 nell'header `X-KSB-Signature` | §5.1 |
 | 16 | Risposte dell'API: 200 e "nessun dettaglio" | in più 422 con i soli nomi dei campi, 503 se il database non risponde | §5.1 |
-| 17 | Guardian: heartbeat di engine e telegram | solo l'engine finché non esiste il processo telegram (Fase 3) | §5.7 |
+| 17 | Guardian: heartbeat di engine e telegram | entrambi dalla Fase 3; il bot che tace dà un allarme, non blocca il trading | §5.7 |
 | 18 | Allarmi del guardian anche diretti | diretti, e registrati nella coda come già inviati | §5.7 |
-| 19 | Modalità da Telegram | fino alla Fase 3 da terminale, a engine fermo; live rifiutato fino alla Fase 5 | §5.8, §6 |
+| 19 | Modalità da Telegram | /mode paper\|testnet eseguito dall'engine; da terminale `ksb mode`, a engine fermo; live rifiutato fino alla Fase 5 | §5.8, §6 |
 | 20 | Capitale paper non definito | `paper.initial_balance` registrato al primo avvio | §6 |
 | 21 | Cartelle previste | in più `runtime/` e `cli.py`; `security/` rinviata alla Fase 5 | §9 |
+| 22 | Comandi tutti eseguiti dall'engine | il bot fa da solo ciò che non tocca l'exchange: pausa, limiti, strategie | §5.8 |
+| 23 | Conferma per /closeall, /mode live, limiti | anche per /close, /resume e l'accensione di una strategia; due per il blocco per drawdown | §5.8 |
+| 24 | /resume: non descritto | toglie solo i blocchi visti e confermati; i limiti superati ripartono dall'equity del momento | §5.3, §5.8 |
+| 25 | Comandi arrivati in ritardo: non previsti | ignorati oltre 60 secondi, tranne /pause | §5.8 |
+| 26 | Notifiche una per messaggio | raggruppate: le informative aspettano fino a 5 secondi | §5.8 |
 
 Aggiunte non previste nella versione 0.1, fatte perché servono a far girare e collaudare la Fase 2
 senza Telegram:

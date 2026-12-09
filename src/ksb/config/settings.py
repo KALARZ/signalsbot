@@ -114,6 +114,7 @@ class ExecutionSettings(_Strict):
 class GuardianSettings(_Strict):
     interval_seconds: Annotated[float, Field(ge=5, le=300)] = 30
     engine_heartbeat_timeout_seconds: Annotated[float, Field(ge=30, le=3600)] = 120
+    telegram_heartbeat_timeout_seconds: Annotated[float, Field(ge=30, le=3600)] = 120
     db_timeout_seconds: Annotated[float, Field(ge=30, le=3600)] = 120
     snapshot_seconds: Annotated[float, Field(ge=30, le=3600)] = 300
 
@@ -134,6 +135,10 @@ class ApiSettings(_Strict):
 
 class TelegramSettings(_Strict):
     allowed_user_ids: list[int] = Field(default_factory=list)
+    # Local time (report_timezone) of the daily report, "HH:MM" in quotes; null: no report.
+    daily_report_time: (
+        Annotated[str, StringConstraints(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")] | None
+    ) = "08:00"
 
 
 class PaperSettings(_Strict):

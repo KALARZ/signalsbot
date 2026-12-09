@@ -88,9 +88,20 @@ def configure_logging(*, level: str = "INFO", secrets: Iterable[str] = ()) -> No
 
 
 class _StdlibRedactionFilter(logging.Filter):
+    """Masks secrets in the message and in the traceback (an exception may carry a URL,
+    and Telegram's URLs carry the bot token)."""
+
+    _formatter = logging.Formatter()
+
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = REDACTOR.scrub(record.getMessage())
         record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self._formatter.formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = REDACTOR.scrub(record.exc_text)
+        if record.stack_info:
+            record.stack_info = REDACTOR.scrub(record.stack_info)
         return True
 
 

@@ -166,6 +166,31 @@ class CommandStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class CommandName(StrEnum):
+    """What a row of ``commands`` asks for. The engine executes the first five."""
+
+    CLOSE = "close"  # args: symbol
+    CLOSE_ALL = "closeall"
+    CANCEL = "cancel"  # args: order_id
+    MODE = "mode"  # args: target
+    RESUME = "resume"  # args: pause, halt, drawdown (the blocks the user saw and confirmed)
+    # Executed by the telegram process itself, after the confirmation.
+    UNPAUSE = "unpause"
+    RISK = "risk"  # args: key, value
+    STRATEGY_ON = "strategy_on"  # args: strategy
+
+
+ENGINE_COMMANDS = frozenset(
+    {
+        CommandName.CLOSE,
+        CommandName.CLOSE_ALL,
+        CommandName.CANCEL,
+        CommandName.MODE,
+        CommandName.RESUME,
+    }
+)
+
+
 class NotificationStatus(StrEnum):
     PENDING = "pending"
     SENT = "sent"

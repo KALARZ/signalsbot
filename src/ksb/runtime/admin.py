@@ -51,7 +51,7 @@ from ksb.ingestion.store import Stored, store_signal
 from ksb.observability.audit import record_event
 from ksb.observability.messages import num
 from ksb.portfolio.equity import HELD_STATUSES, allocated_capital, book_cash, realized_pnl
-from ksb.runtime.factory import LIVE_REFUSED, venue_name
+from ksb.runtime.modes import LIVE_REFUSED, venue_name
 
 OPEN_ORDER_STATUSES = PENDING_ORDER_STATUSES | ACTIVE_ORDER_STATUSES
 RECENT_CAPITAL_EVENTS = 10

@@ -1,6 +1,7 @@
 """Telegram message texts (Italian, short, readable on a phone).
 
-All texts live here so that Phase 3 can restyle them in one place.
+Notifications and the outcomes of commands live here; the replies of the bot to its
+commands are in ``ksb.telegram_bot.texts``.
 """
 
 from __future__ import annotations
@@ -59,6 +60,12 @@ def num(value: Decimal, places: int | None = None) -> str:
     groups.insert(0, integer)
     result = ".".join(groups)
     return f"{sign}{result},{fraction}" if fraction else f"{sign}{result}"
+
+
+def price(value: Decimal) -> str:
+    """A price with the decimals that matter: 46.323,53 · 2,4512 · 0,00001234."""
+    places = 2 if value >= 100 else 4 if value >= 1 else 8
+    return num(value, places)
 
 
 def money(value: Decimal, quote: str) -> str:
@@ -247,6 +254,7 @@ STEP_NAMES = {
     "equity": "calcolo dell'equity",
     "alerts": "allarmi",
     "heartbeat": "segnale di vita",
+    "commands": "comandi da Telegram",
 }
 
 
@@ -282,6 +290,17 @@ def engine_back(mode: Mode) -> str:
     return f"{tag(mode)} · ✅ L'engine è di nuovo attivo."
 
 
+def bot_silent(mode: Mode, seconds: int) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ Il bot Telegram non dà segni di vita da {seconds} secondi: "
+        "comandi e notifiche non passano. Gli allarmi del guardian arrivano lo stesso."
+    )
+
+
+def bot_back(mode: Mode) -> str:
+    return f"{tag(mode)} · ✅ Il bot Telegram è di nuovo attivo."
+
+
 def guardian_blind(mode: Mode, seconds: int) -> str:
     return (
         f"{tag(mode)} · ⚠️ Il guardian non riesce a valutare le posizioni da {seconds} secondi: "
@@ -312,3 +331,43 @@ def database_down_at_start(process: str, seconds: int) -> str:
 
 def database_back(mode: Mode, seconds: int) -> str:
     return f"{tag(mode)} · ✅ Database di nuovo raggiungibile, dopo {seconds} secondi."
+
+
+# ---------------------------------------------------------------------- commands (Telegram)
+
+CLOSE_OUTCOME_TEXT = {
+    "closed": "chiusa",
+    "settling": "venduta, attendo le ultime esecuzioni dall'exchange",
+    "already_closed": "era già chiusa",
+    "closing": "chiusura già in corso",
+    "busy": "ingresso ancora in corso: riprova tra poco",
+    "needs_attention": "va controllata a mano: non la tocco",
+    "failed": "vendita non riuscita, resta aperta con il suo stop",
+    "unknown": "esito della vendita sconosciuto: lo verifico e ti avviso",
+    "error": "errore interno: la verifico con la riconciliazione",
+}
+
+
+def signal_received(
+    mode: Mode, symbol: str, strategy: str, action: str, timeframe: str, source: str
+) -> str:
+    what = "Acquisto" if action == "buy" else "Chiusura" if action == "close" else action
+    return f"{tag(mode)} · 📩 Segnale: {what} {symbol} ({strategy}, {timeframe}) da {source}"
+
+
+def closes_done(lines: list[str], *, entries_allowed: bool, all_positions: bool) -> str:
+    text = "\n".join(f"• {line}" for line in lines)
+    if all_positions and entries_allowed:
+        text += "\nI nuovi ingressi restano consentiti: /pause per fermarli."
+    return text
+
+
+def resumed(lifted: list[str], restarted: list[str], still: list[str]) -> str:
+    text = "▶️ Tolto: " + ", ".join(lifted) + "."
+    if restarted:
+        text += " Ripartono dall'equity attuale: " + ", ".join(restarted) + "."
+    if still:
+        text += " Resta attivo: " + ", ".join(still) + "."
+    else:
+        text += " Nuovi ingressi di nuovo consentiti."
+    return text

@@ -10,10 +10,13 @@ simulated account as the bot's capital, then a startup reconciliation runs.
 2. trading rules reloaded when stale;
 3. reconciliation every ``reconcile_seconds``, sooner after a failure or when
    an order has an unknown outcome;
-4. pending signals: validator, Risk Manager, orders;
-5. order states and positions every ``order_poll_seconds``;
-6. equity snapshot and loss limits every ``snapshot_seconds``;
-7. alerts of the circuit breaker, heartbeat.
+4. commands from Telegram (runtime/commands.py): before the signals, so a
+   /closeall is not overtaken by an entry. After a /mode the process stops here
+   and is built again for the new mode;
+5. pending signals: validator, Risk Manager, orders;
+6. order states and positions every ``order_poll_seconds``;
+7. equity snapshot and loss limits every ``snapshot_seconds``;
+8. alerts of the circuit breaker, heartbeat.
 
 Each step runs on its own: a failing step is logged and alerted, and the others
 go on. When a step that touches orders fails, no new entry is opened until a
@@ -54,13 +57,14 @@ from ksb.portfolio.equity import (
 )
 from ksb.risk.limits import current_limits
 from ksb.risk.manager import Gate
+from ksb.runtime.commands import CommandExecutor
 from ksb.runtime.errors import LockLost, ModeChanged, StartupRefused
 from ksb.runtime.locks import ProcessLock
 from ksb.runtime.pipeline import SignalPipeline
 
 ACTOR = "engine"
 HUNDRED = Decimal(100)
-ORDER_STEPS = frozenset({"signals", "orders"})  # a failure may leave the books behind
+ORDER_STEPS = frozenset({"signals", "orders", "commands"})  # the books may be behind
 RULES_REFRESH_SECONDS = 60.0
 INCOMPLETE_ALERT_AFTER = timedelta(minutes=5)
 RETRY_SECONDS = 30.0
@@ -74,6 +78,7 @@ class EngineService:
         settings: Settings,
         engine: ExecutionEngine,
         pipeline: SignalPipeline,
+        commands: CommandExecutor,
         reconciler: Reconciler,
         rules: RulesBook,
         health: ExchangeHealth,
@@ -86,6 +91,7 @@ class EngineService:
         self.cfg = settings.execution
         self.engine = engine
         self.pipeline = pipeline
+        self.commands = commands
         self.reconciler = reconciler
         self.rules = rules
         self.health = health
@@ -102,6 +108,7 @@ class EngineService:
         self.reconciled = False
         self.blocked_symbols: frozenset[str] = frozenset()
         self.last_report: ReconcileReport | None = None
+        self._report_at: datetime | None = None
         self._reconcile_now = False
         self._incomplete_since: datetime | None = None
         self._incomplete_alerted = False
@@ -150,6 +157,9 @@ class EngineService:
             raise StartupRefused("simboli non quotati sull'exchange: " + ", ".join(missing))
         if self.paper_capital is not None:
             self._fund_paper(self.paper_capital)
+        interrupted = self.commands.recover()
+        if interrupted:
+            self.log.warning("commands_interrupted", count=interrupted)
         self.started_at = self.clock.now()
         self._beat("reconciling")
         self._run_reconcile(startup=True)
@@ -178,9 +188,16 @@ class EngineService:
             self._rules_refresh.done(now)
             self._step("rules", lambda: self.rules.refresh_if_stale(self.settings.symbols))
         self._step("reconcile", lambda: self._reconcile_if_due(now))
+        self._step("commands", self.commands.run)
+        if self.commands.switched_to is not None:
+            raise ModeChanged(
+                f"modalità cambiata da Telegram: {self.mode.value} → "
+                f"{self.commands.switched_to.value}"
+            )
         self._step("signals", self._signals)
-        if self.pipeline.reconcile_needed:
+        if self.pipeline.reconcile_needed or self.commands.reconcile_needed:
             self.pipeline.reconcile_needed = False
+            self.commands.reconcile_needed = False
             self._step("reconcile", self._run_reconcile)
         if self._poll.due(now):
             self._poll.done(now)
@@ -282,6 +299,7 @@ class EngineService:
         self._reconcile.done(now)
         report = self.reconciler.run(startup=startup)
         self.last_report = report
+        self._report_at = now
         self.reconciled = report.complete
         self.blocked_symbols = frozenset(report.blocked_symbols)
         if report.complete:
@@ -310,6 +328,9 @@ class EngineService:
         quotes = {symbol: self.adapter.fetch_quote(symbol) for symbol in sorted(symbols)}
         now = self.clock.now()
         with self.db.transaction() as s:
+            # The state row first: a /resume committed meanwhile is seen with its reset
+            # snapshot, instead of being undone by a check made on the data before it.
+            system_state(s, for_update=True)
             valuation = value_portfolio(
                 s,
                 self.mode,
@@ -381,9 +402,26 @@ class EngineService:
                     "reconciled": self.reconciled,
                     "exchange_ok": not self.health.is_open(),
                     "blocked_symbols": sorted(self.blocked_symbols),
+                    **self._balances(),
                 },
             )
         self._heartbeat.done(now)
+
+    def _balances(self) -> dict[str, object]:
+        """The account's balances of the quote asset and of the basket, as the last
+        reconciliation read them: /balance shows them without holding exchange keys."""
+        report = self.last_report
+        if report is None or not report.balances:
+            return {}
+        assets = {self.settings.quote_asset, *(s.split("/")[0] for s in self.settings.symbols)}
+        return {
+            "balances": {
+                asset: {"free": balance.free, "locked": balance.locked}
+                for asset, balance in sorted(report.balances.items())
+                if asset in assets
+            },
+            "balances_at": self._report_at,
+        }
 
     # ================================================================== helpers
 

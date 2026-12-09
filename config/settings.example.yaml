@@ -73,8 +73,11 @@ api:
   port: 8080
 
 telegram:
-  # User ID Telegram autorizzati (numeri, non username): gli altri vengono ignorati.
+  # User ID Telegram autorizzati (numeri, non username): gli altri vengono ignorati e
+  # registrati nei log. Per trovare il tuo: README, "Bot Telegram". Esempio: [123456789]
   allowed_user_ids: []
+  # Ora del report giornaliero (fuso di report_timezone), tra virgolette. null: nessun report.
+  daily_report_time: "08:00"
 
 # Paper trading: conto simulato sui prezzi reali di Binance. Usa un saldo simile al capitale
 # che pensi di assegnare al bot. Lo stato si salva in state_path e sopravvive ai riavvii.

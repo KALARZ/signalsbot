@@ -51,6 +51,7 @@ class ReconcileReport:
     blocked_symbols: set[str] = field(default_factory=set)  # no new entries on these
     problems: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
+    balances: dict[str, Balance] = field(default_factory=dict, compare=False)  # read at start
 
     def block(self, symbol: str, problem: str) -> None:
         self.blocked_symbols.add(symbol)
@@ -75,6 +76,7 @@ class Reconciler:
         grace period is over instead of once."""
         report = ReconcileReport()
         balances = self._read_balances(report)  # first of all: see _check_balances
+        report.balances = dict(balances or {})
         self._abandon_intents(report)
         for order_id in self._order_ids(UNRESOLVED):
             self.desk.resolve(order_id, blocking=startup)

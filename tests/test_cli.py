@@ -263,6 +263,38 @@ def test_an_engine_that_must_not_start_exits_with_the_refusal_code(
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # handlers given back
 
 
+def test_the_telegram_bot_needs_its_token_and_its_users(
+    db: Database, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("KSB_TELEGRAM_BOT_TOKEN", raising=False)
+    assert cli.main(["telegram"]) == cli.EXIT_REFUSED
+    assert "KSB_TELEGRAM_BOT_TOKEN" in capsys.readouterr().err
+
+    monkeypatch.setenv("KSB_TELEGRAM_BOT_TOKEN", "123456:telegram-token")
+    assert cli.main(["telegram"]) == cli.EXIT_REFUSED  # the example lists no user
+    err = capsys.readouterr().err
+    assert "allowed_user_ids" in err
+    assert "123456:telegram-token" not in err
+
+
+def test_the_telegram_bot_runs_until_asked_to_stop(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
+
+    class FakeBot:
+        def stop(self) -> None:
+            ran.append("stop")
+
+        async def run(self) -> None:
+            ran.append("run")
+
+    monkeypatch.setattr(factory, "build_telegram", lambda **_: FakeBot())
+
+    assert cli.main(["telegram"]) == cli.EXIT_OK
+    assert ran == ["run"]
+
+
 def test_an_unexpected_error_exits_with_code_one(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

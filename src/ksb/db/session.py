@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import Engine, create_engine, event, select
+from sqlalchemy import CursorResult, Engine, Update, create_engine, event, select
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
@@ -73,3 +73,12 @@ def system_state(session: Session, *, for_update: bool = False) -> SystemState:
     if state is None:
         raise RuntimeError("system_state is missing: run 'ksb db init'")
     return state
+
+
+def rows_updated(session: Session, statement: Update) -> int:
+    """Run a conditional UPDATE and return the rows it changed: 0 when the condition failed.
+
+    The way to take a row from one state to the next when two processes may race for it.
+    """
+    result = session.execute(statement.execution_options(synchronize_session=False))
+    return cast("CursorResult[Any]", result).rowcount

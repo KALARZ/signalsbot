@@ -481,3 +481,23 @@ class RiskManager:
         s.add(decision)
         s.flush()
         return decision
+
+
+def record_manual_close(
+    s: Session, *, command_id: int, position: Position, limits: RiskLimits, settings: Settings
+) -> RiskDecision:
+    """A close asked from Telegram (/close, /closeall): approved like a close signal."""
+    decision = RiskDecision(
+        mode=position.mode,
+        command_id=command_id,
+        approved=True,
+        checks=[
+            {"check": "command", "passed": True, "detail": "chiusura manuale da Telegram"},
+            {"check": "position", "passed": True, "detail": f"posizione {position.id}"},
+        ],
+        inputs=jsonable({"position_id": position.id, "quantity": position.quantity}),
+        config_hash=limits_hash(limits, settings.sizing),
+    )
+    s.add(decision)
+    s.flush()
+    return decision

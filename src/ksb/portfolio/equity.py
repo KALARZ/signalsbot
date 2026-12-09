@@ -8,6 +8,13 @@ Loss limits compare the equity with the equity 24 hours / 7 days earlier,
 adjusted for deposits and withdrawals in between. Drawdown is measured from a
 high-water mark that moves with deposits and withdrawals, so they never count
 as profit or loss.
+
+A manual resume (/resume) restarts from the current equity every limit still
+crossed at that moment, or it would trip again at the next check: it writes a
+snapshot whose ``source`` is ``reset:`` followed by the limits restarted (``d``
+24 hours, ``w`` 7 days, ``p`` the peak of the drawdown). Until 24 hours / 7 days
+have passed, that snapshot is the reference of the restarted window; the peak
+restarts from its equity. Limits that were not crossed keep counting.
 """
 
 from __future__ import annotations
@@ -197,7 +204,34 @@ class LossCheck:
         }
 
 
-def _reference(session: Session, mode: Mode, at: datetime) -> tuple[Decimal, datetime] | None:
+RESET_SOURCE = "reset:"
+RESET_DAILY, RESET_WEEKLY, RESET_PEAK = "d", "w", "p"
+
+
+def _latest_reset(
+    session: Session, mode: Mode, after: datetime, until: datetime, flag: str
+) -> EquitySnapshot | None:
+    """The latest reset of ``flag`` in (``after``, ``until``]. Resets are rare: read them all."""
+    resets = session.scalars(
+        select(EquitySnapshot)
+        .where(EquitySnapshot.mode == mode)
+        .where(EquitySnapshot.source.startswith(RESET_SOURCE))
+        .where(EquitySnapshot.ts > after, EquitySnapshot.ts <= until)
+        .order_by(EquitySnapshot.ts.desc(), EquitySnapshot.id.desc())
+    )
+    for snapshot in resets:
+        if flag in snapshot.source[len(RESET_SOURCE) :]:
+            return snapshot
+    return None
+
+
+def _reference(
+    session: Session, mode: Mode, now: datetime, span: timedelta, flag: str
+) -> tuple[Decimal, datetime] | None:
+    at = now - span
+    reset = _latest_reset(session, mode, at, now, flag)
+    if reset is not None:  # restarted by /resume within the window
+        return reset.equity, reset.ts
     before = session.scalars(
         select(EquitySnapshot)
         .where(EquitySnapshot.mode == mode)
@@ -216,9 +250,15 @@ def _reference(session: Session, mode: Mode, at: datetime) -> tuple[Decimal, dat
 
 
 def _window_loss(
-    session: Session, mode: Mode, now: datetime, span: timedelta, equity: Decimal, pct: Decimal
+    session: Session,
+    mode: Mode,
+    now: datetime,
+    span: timedelta,
+    flag: str,
+    equity: Decimal,
+    pct: Decimal,
 ) -> tuple[Decimal, Decimal]:
-    reference = _reference(session, mode, now - span)
+    reference = _reference(session, mode, now, span, flag)
     if reference is None:
         return ZERO, equity * pct / HUNDRED
     ref_equity, ref_ts = reference
@@ -247,8 +287,12 @@ def check_losses(
     limits: RiskLimits,
 ) -> LossCheck:
     equity = valuation.equity
-    loss_24h, limit_24h = _window_loss(session, mode, now, DAY, equity, limits.daily_loss_limit_pct)
-    loss_7d, limit_7d = _window_loss(session, mode, now, WEEK, equity, limits.weekly_loss_limit_pct)
+    loss_24h, limit_24h = _window_loss(
+        session, mode, now, DAY, RESET_DAILY, equity, limits.daily_loss_limit_pct
+    )
+    loss_7d, limit_7d = _window_loss(
+        session, mode, now, WEEK, RESET_WEEKLY, equity, limits.weekly_loss_limit_pct
+    )
     hwm = high_water_mark(session, mode, now, equity)
     drawdown = ZERO if hwm <= 0 else derived((hwm - equity) * HUNDRED / hwm)
     floor = hwm * (1 - limits.max_drawdown_pct / HUNDRED)
@@ -295,6 +339,36 @@ def write_snapshot(
         realized_pnl_total=derived(valuation.realized_pnl),
         high_water_mark=derived(check.high_water_mark),
         drawdown_pct=check.drawdown_pct,
+    )
+    session.add(snapshot)
+    return snapshot
+
+
+def write_reset(
+    session: Session,
+    mode: Mode,
+    now: datetime,
+    valuation: Valuation,
+    check: LossCheck,
+    *,
+    flags: str,
+) -> EquitySnapshot:
+    """The snapshot of a manual resume: the limits in ``flags`` restart from this equity."""
+    if not flags or set(flags) - {RESET_DAILY, RESET_WEEKLY, RESET_PEAK}:
+        raise ValueError(f"invalid reset flags: {flags!r}")
+    hwm = valuation.equity if RESET_PEAK in flags else check.high_water_mark
+    drawdown = ZERO if hwm <= 0 else derived((hwm - valuation.equity) * HUNDRED / hwm)
+    snapshot = EquitySnapshot(
+        mode=mode,
+        ts=now,
+        source=RESET_SOURCE + flags,
+        equity=derived(valuation.equity),
+        cash=derived(valuation.cash),
+        positions_value=derived(valuation.positions_value),
+        unrealized_pnl=derived(valuation.unrealized_pnl),
+        realized_pnl_total=derived(valuation.realized_pnl),
+        high_water_mark=derived(hwm),
+        drawdown_pct=max(drawdown, ZERO),
     )
     session.add(snapshot)
     return snapshot
