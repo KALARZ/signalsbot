@@ -159,10 +159,12 @@ class SignalValidator:
         if quote is None:
             return NO_PRICE
         drift = abs(quote.ask - signal.price)
-        if drift > distance * sizing.max_price_drift_fraction:
-            share = drift * HUNDRED / distance
+        allowed = distance * sizing.max_price_drift_fraction
+        if drift > allowed:
             return _reject(
                 "price_drift",
-                f"il prezzo si è già mosso del {messages.num(share, 0)}% della distanza dallo stop",
+                f"prezzo del segnale troppo lontano dal mercato: segnale "
+                f"{messages.price(signal.price)}, mercato {messages.price(quote.ask)}; "
+                f"scarto massimo {messages.price(allowed)}",
             )
         return None

@@ -171,6 +171,10 @@ def test_price_drift_beyond_a_quarter_of_the_stop_distance_is_rejected(
     assert verdict.valid is valid
     if not valid:
         assert verdict.code == "price_drift"
+        assert verdict.detail == (
+            "prezzo del segnale troppo lontano dal mercato: segnale 90.000,00, "
+            f"mercato {'90.451,00' if ask == '90451' else '89.549,00'}; scarto massimo 450,00"
+        )
 
 
 def test_without_a_price_the_signal_waits_for_the_next_pass(world: World) -> None:
