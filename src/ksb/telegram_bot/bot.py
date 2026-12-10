@@ -177,6 +177,7 @@ class ControlBot:
         self.sleep: Callable[[float], Coroutine[Any, Any, None]] = asyncio.sleep
         self._stopping = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._calls: set[asyncio.Future[Any]] = set()  # database calls in their threads
         self._strangers: dict[int, float] = {}
         self._outbox_failures = 0
         self._outbox_retry_at = 0.0
@@ -277,6 +278,8 @@ class ControlBot:
                 await self.app.stop()
         with suppress(Exception):
             await self.app.shutdown()
+        if self._calls:  # calls of the cancelled tasks, still running in their threads
+            await asyncio.wait(set(self._calls))
         with suppress(Exception):
             await self._run(self.panel.stopped, self.started_at)
         with suppress(Exception):
@@ -315,8 +318,20 @@ class ControlBot:
             log.error("telegram_task_failed", exc_info=task.exception())
 
     async def _run(self, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        """A database call, in a thread: the event loop keeps polling meanwhile."""
-        return await asyncio.to_thread(function, *args, **kwargs)
+        """A database call, in a thread: the event loop keeps polling meanwhile.
+
+        Cancelling the caller does not stop the thread, so the call is kept until it
+        ends: the stop waits for it before the last heartbeat and the lock release.
+        """
+        call = asyncio.ensure_future(asyncio.to_thread(function, *args, **kwargs))
+        self._calls.add(call)
+        call.add_done_callback(self._call_done)
+        return await asyncio.shield(call)
+
+    def _call_done(self, call: asyncio.Future[Any]) -> None:
+        self._calls.discard(call)
+        if not call.cancelled():
+            call.exception()  # marked as read: asyncio would log it if the caller was cancelled
 
     # ================================================================== handlers
 

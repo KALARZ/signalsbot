@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
@@ -265,6 +266,45 @@ def test_the_process_polls_sends_and_stops_cleanly(
     assert any(t.startswith("⏸ In pausa") for t in harness.telegram.sent())
     assert not harness.bot.lock.held()
     assert harness.bot.app.running is False
+
+
+def test_a_heartbeat_still_being_written_at_the_stop_does_not_outlive_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Database calls run in threads, which cancelling their task does not stop: the stop
+    # waits for them, or a late "running" would land after "stopped".
+    monkeypatch.setattr(bot_module, "HEARTBEAT_SECONDS", 0.01)
+    harness = Harness.build(world)
+    panel = harness.bot.panel
+    beating, stopped = threading.Event(), threading.Event()
+    real_beat, real_stopped = panel.beat, panel.stopped
+
+    def slow_beat(started_at: datetime, users: int) -> None:
+        beating.set()
+        stopped.wait(0.5)  # if the stop did not wait, "stopped" would be written meanwhile
+        real_beat(started_at, users)
+
+    def stopped_and_told(started_at: datetime) -> None:
+        real_stopped(started_at)
+        stopped.set()
+
+    monkeypatch.setattr(panel, "beat", slow_beat)
+    monkeypatch.setattr(panel, "stopped", stopped_and_told)
+
+    async def main() -> None:
+        task = asyncio.create_task(harness.bot.run())
+        for _ in range(500):
+            if beating.is_set():
+                break
+            await asyncio.sleep(0.01)
+        harness.bot.stop()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(main())
+    assert beating.is_set()
+    with world.db.transaction() as s:
+        assert s.get_one(Heartbeat, "telegram").status == "stopped"
+    assert not harness.bot.lock.held()
 
 
 def test_a_second_bot_waits_for_the_lock(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
