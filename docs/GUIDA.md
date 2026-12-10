@@ -41,21 +41,27 @@ ssh root@IP_DEL_VPS
    cd ~/signalsbot
    ```
 
-2. Ferma il bot, se sta girando: nei terminali dove l'hai avviato premi Ctrl-C. Poi controlla che
-   non sia rimasto acceso nulla:
-
-   ```bash
-   pgrep -af "ksb "
-   ```
-
-   Se non stampa niente, va bene. Se stampa righe con `ksb engine`, `ksb guardian`, `ksb telegram`
-   o `ksb api`, fermale con:
+2. Ferma il bot, se sta girando:
 
    ```bash
    pkill -TERM -f "ksb (engine|guardian|telegram|api)"
    ```
 
-   e ricontrolla con `pgrep` dopo qualche secondo.
+   Dopo qualche secondo controlla che non sia rimasto acceso nulla:
+
+   ```bash
+   pgrep -af "bin/ksb "
+   ```
+
+   Non deve stampare niente; se stampa ancora righe, aspetta qualche secondo e ripeti. Poi chiudi
+   la sessione tmux del passo 2, se c'è:
+
+   ```bash
+   tmux kill-session -t ksb
+   ```
+
+   Se risponde `can't find session: ksb`, `no server running` o `command not found`, non c'era:
+   va bene così.
 
 3. Controlla che non ci siano modifiche locali ai file del progetto:
 
@@ -160,73 +166,120 @@ Con `tmux` restano accesi anche a terminale chiuso. È una soluzione provvisoria
 apt install -y tmux
 ```
 
-Ogni volta che devi avviare il bot:
+**Avvio.** Ogni volta che devi avviare il bot, lancia questi comandi uno alla volta, nel terminale
+normale del VPS. Creano una sessione tmux di nome `ksb` con tre finestre, una per processo, e ci
+avviano engine, guardian e bot Telegram. Non servono scorciatoie da tastiera.
 
-1. Apri una sessione tmux di nome `ksb`:
-
-   ```bash
-   tmux new -s ksb
-   ```
-
-   Si apre un terminale nuovo, con una barra verde in basso: sei dentro tmux.
-
-2. Prepara il terminale (cartella, ambiente Python, segreti):
+1. La sessione, con la finestra dell'engine:
 
    ```bash
-   cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a
+   tmux new-session -d -s ksb -n engine
    ```
 
-3. Avvia l'engine:
+   Se risponde `duplicate session: ksb`, la sessione c'è già: fermala come in «Fermare il bot»
+   qui sotto e ricomincia.
+
+2. Le finestre del guardian e del bot:
 
    ```bash
-   ksb engine
+   tmux new-window -t ksb -n guardian
    ```
-
-4. Apri una seconda finestra: premi **Ctrl-B**, lascia, poi premi **C**. Incolla di nuovo la riga
-   del punto 2, poi:
 
    ```bash
-   ksb guardian
+   tmux new-window -t ksb -n telegram
    ```
 
-5. Terza finestra: **Ctrl-B**, poi **C**. La riga del punto 2, poi:
+3. Avvia i tre processi, ognuno nella sua finestra. Ogni riga entra nella cartella, attiva
+   l'ambiente Python, carica i segreti e lancia il processo:
 
    ```bash
-   ksb telegram
+   tmux send-keys -t ksb:engine 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb engine' Enter
    ```
 
-6. Esci da tmux lasciando tutto acceso: **Ctrl-B**, poi **D**. Ora puoi chiudere la connessione
-   con `exit`: il bot continua a girare.
+   ```bash
+   tmux send-keys -t ksb:guardian 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb guardian' Enter
+   ```
 
-Per rientrare e vedere cosa fanno i processi:
+   ```bash
+   tmux send-keys -t ksb:telegram 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb telegram' Enter
+   ```
+
+4. Dopo qualche secondo controlla che girino tutti e tre:
+
+   ```bash
+   pgrep -af "bin/ksb "
+   ```
+
+   Devono comparire tre righe, che finiscono con `ksb engine`, `ksb guardian` e `ksb telegram`. Se
+   ne manca una, leggi l'errore nella sua finestra (qui sotto) e mandamelo.
+
+Ora puoi chiudere la connessione con `exit`: il bot continua a girare.
+
+**Leggere cosa scrivono i processi.** Le ultime 60 righe di una finestra, senza entrare in tmux (al
+posto di `engine` puoi scrivere `guardian` o `telegram`; nei log non finiscono mai chiavi né
+token):
+
+```bash
+tmux capture-pane -p -J -t ksb:engine -S -60
+```
+
+**Guardare i processi dal vivo.** Entra nella sessione:
 
 ```bash
 tmux attach -t ksb
 ```
 
-- **Ctrl-B** poi **0**, **1** o **2**: passi alla finestra di engine, guardian o telegram.
-- **Ctrl-B** poi **[**: scorri indietro con le frecce o PagSu; **q** per tornare in fondo.
-- **Ctrl-B** poi **D**: esci lasciando tutto acceso.
-- Per fermare un processo: vai nella sua finestra e premi Ctrl-C.
+Dentro tmux i comandi sono due tasti in sequenza: tieni premuto **Ctrl** e premi **b**, **lascia
+tutti e due i tasti**, poi premi il secondo tasto da solo, minuscolo:
 
-Per mandarmi le ultime righe dell'engine senza entrare in tmux (nei log non finiscono mai chiavi
-né token; `0` è la finestra dell'engine, `1` del guardian, `2` del bot):
+- **Ctrl-b**, poi **0**, **1** o **2**: le finestre di engine, guardian e telegram. La barra verde
+  in basso le elenca; l'asterisco segna quella in cui sei;
+- **Ctrl-b**, poi **PagSu**: scorri indietro con le frecce o PagSu e PagGiù; **q** per tornare in
+  fondo;
+- **Ctrl-b**, poi **d**: esci da tmux lasciando tutto acceso. Anche chiudere la finestra di
+  PowerShell va bene.
+
+Se dopo Ctrl-b il secondo tasto non fa niente, di solito Ctrl era ancora premuto o la lettera era
+maiuscola (controlla il Bloc Maiusc). Dentro tmux non premere Ctrl-C: ferma il processo della
+finestra in cui sei.
+
+**Riavviare un solo processo**, per esempio l'engine dopo un errore. Se è terminato, rilancialo
+nella sua finestra, che ha già cartella, ambiente e segreti:
 
 ```bash
-tmux capture-pane -p -t ksb:0 -S -60
+tmux send-keys -t ksb:engine 'ksb engine' Enter
 ```
 
-Se usi i segnali di TradingView (`api.enabled: true`), serve una quarta finestra con `ksb api`. Con
-il file di esempio non serve.
+Se invece è acceso ma bloccato, prima fermalo:
+
+```bash
+tmux send-keys -t ksb:engine C-c
+```
+
+Aspetta che termini (con `capture-pane` vedi tornare il prompt `root@…`), poi rilancialo come sopra.
+Per guardian e bot è uguale, con `guardian` o `telegram` al posto di `engine` in entrambi i punti.
+
+**Fermare il bot** (prima di un aggiornamento, o per ripartire da capo): i tre comandi del passo 1,
+punto 2.
+
+Se usi i segnali di TradingView (`api.enabled: true`), serve una quarta finestra:
+`tmux new-window -t ksb -n api`, poi la riga di avvio con `ksb:api` e `ksb api`. Con il file di
+esempio non serve.
 
 **Dopo un riavvio del VPS** (aggiornamenti di sistema, manutenzione del provider) tmux e i processi
-non ci sono più: rifai questo passo dal punto 1.
+non ci sono più: rifai l'avvio dal punto 1.
 
 ## 3. Controlli dopo l'avvio (5 minuti)
 
-1. Nella finestra dell'engine (**Ctrl-B** poi **0**) cerca la riga `strategies_ready`: elenca le
-   strategie pronte, almeno `manual` e `rotation`. Se invece l'engine si ferma con un errore,
-   mandami le ultime righe.
+1. **Sul VPS**, controlla che l'engine abbia caricato le strategie:
+
+   ```bash
+   tmux capture-pane -p -J -t ksb:engine -S -200 | grep strategies_ready
+   ```
+
+   Deve comparire una riga con `strategies_ready` e l'elenco delle strategie pronte, almeno
+   `manual` e `rotation`. Se non compare niente, leggi le ultime righe dell'engine (passo 2) e
+   mandamele.
 2. Su Telegram:
    - `/status`: modalità PAPER, ingressi consentiti, processi engine, guardian e telegram attivi;
    - `/strategies`: `rotation` accesa;
@@ -300,20 +353,19 @@ potrebbe aprire solo trade sempre più piccoli. Non si toglie da solo. Prima di 
 `/resume` chiede due conferme: il massimo dell'equity riparte da quel momento, quindi da lì il bot
 può perdere un altro 15%.
 
-**L'engine non dà segni di vita.** Sul VPS:
+**L'engine non dà segni di vita.** Sul VPS leggi le sue ultime righe:
 
 ```bash
-tmux attach -t ksb
+tmux capture-pane -p -J -t ksb:engine -S -60
 ```
 
-Poi **Ctrl-B** e **0**. Se il processo è terminato (vedi di nuovo il prompt), copia le ultime righe
-e mandamele, poi riavvialo con `ksb engine`. Se è acceso ma fermo, premi Ctrl-C, aspetta che
-termini e riavvialo. All'avvio l'engine si riallinea con l'exchange prima di accettare nuovi
+Se in fondo c'è di nuovo il prompt `root@…`, l'engine è terminato: mandami le righe prima del
+prompt. Poi riavvialo, o fermalo e riavvialo se è acceso ma bloccato, come in «Riavviare un solo
+processo» (passo 2). All'avvio l'engine si riallinea con l'exchange prima di accettare nuovi
 ingressi.
 
 **Il bot Telegram non dà segni di vita.** Il guardian ti avvisa lo stesso: i suoi allarmi non
-passano dal bot. Entra in tmux, finestra 2 (**Ctrl-B** poi **2**), guarda l'errore e riavvialo con
-`ksb telegram`.
+passano dal bot. Leggi le ultime righe della finestra `telegram` e riavvialo allo stesso modo.
 
 **Database irraggiungibile.** Il guardian ha già cancellato gli ordini d'ingresso in attesa; le
 posizioni restano protette dagli stop. Se il database è PostgreSQL sul VPS, guarda se è acceso:
