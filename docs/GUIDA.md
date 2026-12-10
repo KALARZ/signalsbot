@@ -1,7 +1,7 @@
 # Guida passo passo
 
-Cosa fare, in ordine, da adesso al conto reale. I dettagli tecnici sono nel [README](../README.md) e
-nell'[architettura](ARCHITECTURE.md).
+Cosa fare, in ordine, da adesso al conto reale. I dettagli tecnici sono nel [README](../README.md),
+nella [guida d'installazione](INSTALL.md) e nell'[architettura](ARCHITECTURE.md).
 
 **Come leggere i comandi.** Ogni riquadro contiene un solo comando: copialo così com'è, incollalo e
 premi Invio. Sopra ogni gruppo è scritto dove va lanciato:
@@ -9,23 +9,34 @@ premi Invio. Sopra ogni gruppo è scritto dove va lanciato:
 - **sul PC**: in PowerShell, sul tuo computer;
 - **sul VPS**: nel terminale del VPS, dopo esserti collegato con `ssh root@IP_DEL_VPS`.
 
-Le parole in MAIUSCOLO (per esempio `IP_DEL_VPS`) vanno sostituite con il valore vero.
+Le parole in MAIUSCOLO (per esempio `IP_DEL_VPS`) vanno sostituite con il valore vero. Sul VPS i
+comandi `docker compose` funzionano solo dentro la cartella del bot: appena collegato, entra con
+`cd ~/signalsbot`.
 
 ## Dove siamo
 
-- Le fasi 1–4 sono completate e unite nel branch `main`. Il bot riceve segnali dalle sue strategie
-  (o da TradingView), li controlla, calcola il rischio, apre le posizioni e le protegge con gli
-  stop. Si ferma da solo se perde troppo, e si comanda da Telegram.
-- Manca la Fase 5: Docker, segreti cifrati, controlli prima del live e il live vero e proprio.
-  Fino ad allora il codice rifiuta la modalità live: il bot lavora in paper (soldi finti, prezzi
-  veri di Binance) o sul testnet.
-- In paper gira la strategia `rotation`. Adesso non compra nulla, ed è giusto così: BTC è sotto la
-  sua media a 200 giorni dal 12 novembre 2026, e in quel caso la strategia aspetta. Per questo ti
-  consiglio di accendere anche `trend`, solo in paper (passo 4).
-- Il paper conta già come prova per il live: la Fase 5 cambia come si installa il bot, non come
-  decide i trade. Prima lo avvii, prima hai i dati per decidere.
+- Le fasi 1–5 sono completate. Il bot riceve segnali dalle sue strategie (o da TradingView), li
+  controlla, calcola il rischio, apre le posizioni e le protegge con gli stop. Si ferma da solo se
+  perde troppo, e si comanda da Telegram.
+- La Fase 5 cambia come il bot è installato, non come decide i trade:
+  - i processi girano in Docker: partono da soli e ripartono se cadono, senza tmux;
+  - i segreti (token di Telegram, chiavi di Binance, password del database) stanno in un file
+    cifrato. Dopo ogni riavvio del VPS il bot resta fermo finché non lo sblocchi con la tua
+    passphrase;
+  - il database passa dal file SQLite `data/ksb.db` a PostgreSQL, con tutto lo storico del paper;
+  - il live esiste, ma parte solo dopo i controlli del passo 9 e con due conferme. Finché non lo
+    decidi tu, il bot resta in paper.
+- In paper girano `rotation` e `trend` dal 10 dicembre 2026. `rotation` non compra finché BTC resta
+  sotto la sua media a 200 giorni; `trend` è accesa solo per collaudare il percorso completo
+  (passo 4).
 
-## 1. Aggiorna il VPS (una volta, adesso)
+## 1. Passa a Docker (una volta, circa 30 minuti)
+
+Fino al punto 10 il bot vecchio resta acceso; da lì è fermo per qualche minuto. Le posizioni aperte
+in paper non si perdono: passano nel database nuovo e il bot le ritrova quando riparte.
+
+Se un punto non dà il risultato scritto, fermati e mandami l'output. Fino al punto 16 non si perde
+niente: il file SQLite resta com'è e `.env` resta dov'è.
 
 **Sul PC:**
 
@@ -41,245 +52,272 @@ ssh root@IP_DEL_VPS
    cd ~/signalsbot
    ```
 
-2. Ferma il bot, se sta girando:
+2. Controlla che il database di adesso sia il file SQLite. Deve stampare `1`:
 
    ```bash
-   pkill -TERM -f "ksb (engine|guardian|telegram|api)"
+   grep -c '^KSB_DATABASE_URL=sqlite:///data/ksb.db' .env
    ```
 
-   Dopo qualche secondo controlla che non sia rimasto acceso nulla:
+   Se stampa `0`, fermati e scrivimi: i passi qui sotto valgono per il file SQLite.
+
+3. Installa Docker e PostgreSQL (qualche minuto):
 
    ```bash
-   pgrep -af "bin/ksb "
+   apt update
    ```
-
-   Non deve stampare niente; se stampa ancora righe, aspetta qualche secondo e ripeti. Poi chiudi
-   la sessione tmux del passo 2, se c'è:
 
    ```bash
-   tmux kill-session -t ksb
+   apt install -y docker.io docker-compose-v2 postgresql
    ```
 
-   Se risponde `can't find session: ksb`, `no server running` o `command not found`, non c'era:
-   va bene così.
+   Controlla che Docker risponda. Deve stampare `Docker Compose version` seguito da un numero:
 
-3. Controlla che non ci siano modifiche locali ai file del progetto:
+   ```bash
+   docker compose version
+   ```
+
+4. Scarica il codice nuovo. Il primo comando non deve stampare niente (se compaiono file, fermati e
+   mandami l'output):
 
    ```bash
    git status --short
-   ```
-
-   Non deve stampare niente: `config/settings.yaml`, `.env` e la cartella `data/` sono esclusi da
-   git e non compaiono. Se compaiono file, fermati e mandami l'output.
-
-4. Scarica il codice nuovo e passa a `main`:
-
-   ```bash
-   git fetch origin
-   ```
-
-   ```bash
-   git checkout main
    ```
 
    ```bash
    git pull --ff-only origin main
    ```
 
-5. Attiva l'ambiente Python e installa le dipendenze nuove:
+   Da qui al punto 14 non usare `/backtest` su Telegram: il bot vecchio lo lancerebbe con il codice
+   nuovo e risponderebbe con un errore (senza danni).
+
+5. Costruisci l'immagine del bot. La prima volta ci vogliono alcuni minuti; alla fine compaiono
+   righe con `Built`:
 
    ```bash
-   . .venv/bin/activate
+   docker compose build --pull
+   ```
+
+6. Prepara le cartelle. Quella dei segreti sbloccati sta in RAM e si ricrea a ogni avvio del VPS:
+
+   ```bash
+   cp docker/ksb-tmpfiles.conf /etc/tmpfiles.d/ksb.conf
    ```
 
    ```bash
-   pip install -e .
+   systemd-tmpfiles --create /etc/tmpfiles.d/ksb.conf
    ```
 
-6. Aggiorna il file di configurazione. La Fase 4 ha aggiunto sezioni nuove (paniere di 8 monete,
-   strategie, ricerca): si riparte dal file di esempio e si rimettono i tuoi valori. **Se hai già
-   fatto l'aggiornamento della Fase 4 partendo dal file di esempio nuovo, salta questo punto.**
-
-   Salva una copia del file attuale, fuori dalla cartella del progetto:
+   Quella del file cifrato, leggibile solo dal bot:
 
    ```bash
-   cp config/settings.yaml ~/settings.yaml.bak
+   install -d -m 700 -o 10001 -g 10001 secrets
    ```
 
-   Copia il file di esempio al suo posto:
+   Quella dei report:
 
    ```bash
-   cp config/settings.example.yaml config/settings.yaml
+   install -d -o 10001 -g 10001 reports
    ```
 
-   Guarda le differenze tra il vecchio e il nuovo (le righe con `<` sono del tuo file vecchio,
-   quelle con `>` del nuovo):
+7. Crea il database PostgreSQL. La password è casuale: non la vedi e non devi ricordarla, finisce
+   nel file cifrato.
 
    ```bash
-   diff ~/settings.yaml.bak config/settings.yaml
+   P=$(openssl rand -hex 24)
    ```
-
-   Apri il file nuovo:
 
    ```bash
-   nano config/settings.yaml
+   sudo -u postgres psql -c "CREATE ROLE ksb LOGIN PASSWORD '$P'"
    ```
 
-   e rimetti i tuoi valori personali:
-   - `allowed_user_ids` (sezione `telegram`): il tuo user ID Telegram, es. `[123456789]`;
-   - `daily_report_time` (sezione `telegram`) e `initial_balance` (sezione `paper`), se li avevi
-     cambiati;
-   - ogni altro valore che avevi cambiato tu e che vedi nel `diff`, tranne le sezioni `symbols` e
-     `strategies`, che restano come nel file nuovo.
-
-   Salva con Ctrl-O e Invio, esci con Ctrl-X.
-
-7. Carica i segreti nella shell:
+   Deve stampare `CREATE ROLE`. Un avviso `could not change directory to "/root/signalsbot"` è
+   innocuo: ignoralo, qui e nel comando dopo.
 
    ```bash
-   set -a; . ./.env; set +a
+   sudo -u postgres createdb -O ksb ksb
    ```
 
-8. Scarica le candele storiche, che servono a `/backtest` (la prima volta qualche minuto):
+   Prepara il file da importare: una copia di `.env` con l'indirizzo del database nuovo al posto di
+   quello di SQLite.
 
    ```bash
-   ksb data download
+   (umask 077; sed "s|^KSB_DATABASE_URL=.*|KSB_DATABASE_URL=postgresql+psycopg://ksb:$P@127.0.0.1:5432/ksb|" .env > secrets/import.env)
    ```
-
-9. Controlla lo stato:
 
    ```bash
-   ksb status
+   chown 10001:10001 secrets/import.env
    ```
 
-   Deve mostrare la modalità paper e nessun blocco (o solo quelli che sai di avere).
+   ```bash
+   unset P
+   ```
 
-## 2. Avvia il bot in modo che resti acceso
+   Se la connessione cade prima di `unset P`, la password si perde: ricollegati, rientra nella
+   cartella e rifai questo punto da `P=...`, con `ALTER ROLE` al posto di `CREATE ROLE` e senza
+   `createdb`.
 
-Finora i processi del bot vivevano dentro la sessione SSH: se la connessione cadeva, si fermavano.
-Con `tmux` restano accesi anche a terminale chiuso. È una soluzione provvisoria: con la Fase 5
-(Docker) partiranno da soli.
+8. Crea il file cifrato dei segreti, con la tua passphrase:
 
-**Sul VPS**, una volta sola, installa tmux:
+   ```bash
+   docker compose run --rm ksb secrets import secrets/import.env
+   ```
+
+   Ti chiede una passphrase nuova, due volte. Almeno 12 caratteri; meglio una frase di 4-5 parole a
+   caso. **Salvala nel tuo password manager**: serve a ogni riavvio del VPS e, se la perdi, i
+   segreti non si recuperano (si possono solo rifare: un token nuovo da BotFather, chiavi nuove su
+   Binance, una password nuova per il database). Il comando deve finire elencando i segreti
+   importati, tra cui `KSB_DATABASE_URL` e `KSB_TELEGRAM_BOT_TOKEN`.
+
+   Cancella la copia in chiaro (l'originale, `.env`, resta fino al punto 16):
+
+   ```bash
+   shred -u secrets/import.env
+   ```
+
+9. Sblocca i segreti (chiede la passphrase):
+
+   ```bash
+   docker compose run --rm ksb unlock
+   ```
+
+   Deve stampare `Sbloccato: segreti pronti in /run/ksb per engine, guardian, telegram, api, cli`.
+
+10. Ferma il bot vecchio. Da qui il bot è fermo.
+
+    ```bash
+    pkill -TERM -f "ksb (engine|guardian|telegram|api)"
+    ```
+
+    Dopo qualche secondo controlla. Non deve stampare niente; se stampa righe, aspetta e ripeti:
+
+    ```bash
+    pgrep -af "bin/ksb "
+    ```
+
+    Chiudi la sessione tmux (se risponde `can't find session` o `no server running`, va bene così):
+
+    ```bash
+    tmux kill-session -t ksb
+    ```
+
+11. Dai la cartella `data` (database SQLite, conto paper, candele) all'utente del bot nei
+    container:
+
+    ```bash
+    chown -R 10001:10001 data
+    ```
+
+12. Copia lo storico da SQLite a PostgreSQL:
+
+    ```bash
+    docker compose run --rm ksb db copy data/ksb.db
+    ```
+
+    Deve finire con `Copia riuscita da data/ksb.db: ... righe` e `Modalità: paper`. La copia è
+    tutta o niente: prima di salvare rilegge ogni riga e la confronta con l'originale. Se risponde
+    `sul database di origine è ancora acceso il processo ...`, il bot vecchio non è fermo: torna
+    al punto 10.
+
+13. Controlla lo stato: modalità paper, le posizioni di prima, il capitale. I processi risultano
+    spenti, ed è giusto: non sono ancora partiti.
+
+    ```bash
+    docker compose run --rm ksb status
+    ```
+
+14. Avvia il bot:
+
+    ```bash
+    docker compose up -d
+    ```
+
+    Dopo una ventina di secondi:
+
+    ```bash
+    docker compose ps
+    ```
+
+    `engine`, `guardian` e `telegram` devono essere `Up` (non `Restarting`). Poi guarda le ultime
+    righe dell'engine: tra le altre devono esserci `engine_started` e `strategies_ready`.
+
+    ```bash
+    docker compose logs --tail 40 engine
+    ```
+
+15. Su Telegram:
+    - `/status`: modalità PAPER, engine, guardian e telegram attivi;
+    - `/strategies`: `rotation` e `trend` accese, come prima;
+    - `/positions`: le stesse posizioni di prima.
+
+16. Se tutto torna, cancella `.env`: i segreti adesso sono solo nel file cifrato.
+
+    ```bash
+    shred -u .env
+    ```
+
+    Il file `data/ksb.db` resta lì come copia del vecchio database: non serve più al bot, lo
+    cancelleremo tra qualche settimana.
+
+17. Attiva il backup giornaliero (database, impostazioni, file cifrato e conto paper, conservati
+    14 giorni in `/var/backups/ksb`):
+
+    ```bash
+    ln -s /root/signalsbot/scripts/backup.sh /etc/cron.daily/ksb-backup
+    ```
+
+    Provalo subito. Deve stampare `backup riuscito: /var/backups/ksb/ksb-...`:
+
+    ```bash
+    /etc/cron.daily/ksb-backup
+    ```
+
+Da adesso i comandi `ksb` si lanciano così: `docker compose run --rm ksb COMANDO`, per esempio
+`docker compose run --rm ksb status`. L'ambiente Python `.venv` e tmux non servono più.
+
+## 2. Dopo ogni riavvio del VPS
+
+Docker riavvia i container da solo, ma il bot resta fermo in attesa dei segreti: chi li ha
+decifrati li teneva in RAM, che il riavvio ha svuotato. **Finché non sblocchi, il bot non lavora e
+non può avvisarti**: anche il guardian aspetta, perché senza token non scrive su Telegram.
+
+**Sul VPS:**
 
 ```bash
-apt install -y tmux
+cd ~/signalsbot
 ```
-
-**Avvio.** Ogni volta che devi avviare il bot, lancia questi comandi uno alla volta, nel terminale
-normale del VPS. Creano una sessione tmux di nome `ksb` con tre finestre, una per processo, e ci
-avviano engine, guardian e bot Telegram. Non servono scorciatoie da tastiera.
-
-1. La sessione, con la finestra dell'engine:
-
-   ```bash
-   tmux new-session -d -s ksb -n engine
-   ```
-
-   Se risponde `duplicate session: ksb`, la sessione c'è già: fermala come in «Fermare il bot»
-   qui sotto e ricomincia.
-
-2. Le finestre del guardian e del bot:
-
-   ```bash
-   tmux new-window -t ksb -n guardian
-   ```
-
-   ```bash
-   tmux new-window -t ksb -n telegram
-   ```
-
-3. Avvia i tre processi, ognuno nella sua finestra. Ogni riga entra nella cartella, attiva
-   l'ambiente Python, carica i segreti e lancia il processo:
-
-   ```bash
-   tmux send-keys -t ksb:engine 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb engine' Enter
-   ```
-
-   ```bash
-   tmux send-keys -t ksb:guardian 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb guardian' Enter
-   ```
-
-   ```bash
-   tmux send-keys -t ksb:telegram 'cd ~/signalsbot && . .venv/bin/activate && set -a && . ./.env && set +a && ksb telegram' Enter
-   ```
-
-4. Dopo qualche secondo controlla che girino tutti e tre:
-
-   ```bash
-   pgrep -af "bin/ksb "
-   ```
-
-   Devono comparire tre righe, che finiscono con `ksb engine`, `ksb guardian` e `ksb telegram`. Se
-   ne manca una, leggi l'errore nella sua finestra (qui sotto) e mandamelo.
-
-Ora puoi chiudere la connessione con `exit`: il bot continua a girare.
-
-**Leggere cosa scrivono i processi.** Le ultime 60 righe di una finestra, senza entrare in tmux (al
-posto di `engine` puoi scrivere `guardian` o `telegram`; nei log non finiscono mai chiavi né
-token):
 
 ```bash
-tmux capture-pane -p -J -t ksb:engine -S -60
+docker compose run --rm ksb unlock
 ```
 
-**Guardare i processi dal vivo.** Entra nella sessione:
+Entro pochi secondi i processi partono. Controlla con `/status` su Telegram.
+
+Come accorgerti di un riavvio: il report delle 08:00 non arriva, oppure il provider ti scrive per
+una manutenzione. In quel caso collegati e guarda le ultime righe dell'engine:
 
 ```bash
-tmux attach -t ksb
+docker compose logs --tail 5 engine
 ```
 
-Dentro tmux i comandi sono due tasti in sequenza: tieni premuto **Ctrl** e premi **b**, **lascia
-tutti e due i tasti**, poi premi il secondo tasto da solo, minuscolo:
+Se compare `waiting_for_unlock`, il VPS si è riavviato: sblocca come sopra.
 
-- **Ctrl-b**, poi **0**, **1** o **2**: le finestre di engine, guardian e telegram. La barra verde
-  in basso le elenca; l'asterisco segna quella in cui sei;
-- **Ctrl-b**, poi **PagSu**: scorri indietro con le frecce o PagSu e PagGiù; **q** per tornare in
-  fondo;
-- **Ctrl-b**, poi **d**: esci da tmux lasciando tutto acceso. Anche chiudere la finestra di
-  PowerShell va bene.
+Mentre il bot è fermo, le posizioni:
 
-Se dopo Ctrl-b il secondo tasto non fa niente, di solito Ctrl era ancora premuto o la lettera era
-maiuscola (controlla il Bloc Maiusc). Dentro tmux non premere Ctrl-C: ferma il processo della
-finestra in cui sei.
-
-**Riavviare un solo processo**, per esempio l'engine dopo un errore. Se è terminato, rilancialo
-nella sua finestra, che ha già cartella, ambiente e segreti:
-
-```bash
-tmux send-keys -t ksb:engine 'ksb engine' Enter
-```
-
-Se invece è acceso ma bloccato, prima fermalo:
-
-```bash
-tmux send-keys -t ksb:engine C-c
-```
-
-Aspetta che termini (con `capture-pane` vedi tornare il prompt `root@…`), poi rilancialo come sopra.
-Per guardian e bot è uguale, con `guardian` o `telegram` al posto di `engine` in entrambi i punti.
-
-**Fermare il bot** (prima di un aggiornamento, o per ripartire da capo): i tre comandi del passo 1,
-punto 2.
-
-Se usi i segnali di TradingView (`api.enabled: true`), serve una quarta finestra:
-`tmux new-window -t ksb -n api`, poi la riga di avvio con `ksb:api` e `ksb api`. Con il file di
-esempio non serve.
-
-**Dopo un riavvio del VPS** (aggiornamenti di sistema, manutenzione del provider) tmux e i processi
-non ci sono più: rifai l'avvio dal punto 1.
+- in paper gli stop li simula il bot: non scattano. Quando l'engine riparte, uno stop superato nel
+  frattempo si chiude al prezzo di quel momento, anche peggiore. Nessun soldo vero in gioco;
+- in testnet e in live gli stop sono ordini veri su Binance: scattano anche con il bot fermo.
 
 ## 3. Controlli dopo l'avvio (5 minuti)
 
 1. **Sul VPS**, controlla che l'engine abbia caricato le strategie:
 
    ```bash
-   tmux capture-pane -p -J -t ksb:engine -S -200 | grep strategies_ready
+   docker compose logs engine | grep strategies_ready
    ```
 
-   Deve comparire una riga con `strategies_ready` e l'elenco delle strategie pronte, almeno
-   `manual` e `rotation`. Se non compare niente, leggi le ultime righe dell'engine (passo 2) e
-   mandamele.
+   Deve comparire almeno una riga con `strategies_ready` e l'elenco delle strategie pronte, tra cui
+   `rotation` e `trend`. Se non compare niente, mandami le ultime righe dell'engine (passo 1,
+   punto 14).
 2. Su Telegram:
    - `/status`: modalità PAPER, ingressi consentiti, processi engine, guardian e telegram attivi;
    - `/strategies`: `rotation` accesa;
@@ -291,17 +329,17 @@ non ci sono più: rifai l'avvio dal punto 1.
    timedatectl
    ```
 
-   Deve dire `System clock synchronized: yes`. Se dice `no`, scrivimelo.
+   Deve dire `System clock synchronized: yes` e `NTP service: active`. Se no, scrivimelo.
 
 ## 4. Le strategie in paper
 
 - **`rotation` resta accesa.** È la strategia raccomandata, la più stabile nell'analisi
   walk-forward ([STRATEGIES.md](STRATEGIES.md)). Tornerà a comprare quando BTC risalirà sopra la
   media a 200 giorni: non si può sapere quando.
-- **Accendi anche `trend`, solo in paper.** Nel backtest ha fatto 18 trade negli ultimi 6 mesi:
-  in poche settimane mette alla prova tutto il percorso (segnale, ordine, stop, uscita, notifiche,
-  report) mentre `rotation` aspetta. Su Telegram: `/strategies`, tocca il pulsante di `trend`,
-  conferma. La scelta resta salvata anche se riavvii il bot.
+- **`trend` è accesa solo in paper.** Nel backtest ha fatto 18 trade negli ultimi 6 mesi: in poche
+  settimane mette alla prova tutto il percorso (segnale, ordine, stop, uscita, notifiche, report)
+  mentre `rotation` aspetta. Si accende e si spegne da `/strategies`; la scelta resta salvata anche
+  se riavvii il bot.
 - **Prima del live `trend` va rispenta**, salvo una decisione diversa presa insieme guardando i
   risultati del paper. Nell'analisi si è fermata spesso per i limiti di perdita del conto, e
   `rotation` + `trend` insieme hanno avuto un drawdown massimo del 29%, contro l'11% della sola
@@ -321,7 +359,7 @@ Le notifiche, e cosa fare:
 |---|---|---|
 | segnale, ordine eseguito, stop o target, posizione chiusa | il bot lavora | niente |
 | Rifiutato: … | il bot ha scartato un segnale per le sue regole (stop troppo lontano, rischio aperto al massimo, budget esaurito…) | niente: sono le protezioni che funzionano |
-| Strategia …: nessun nuovo ingresso dalla barra … calcolata troppo tardi | il calcolo è arrivato in ritardo | niente se capita di rado; se si ripete, guarda la finestra dell'engine |
+| Strategia …: nessun nuovo ingresso dalla barra … calcolata troppo tardi | il calcolo è arrivato in ritardo | niente se capita di rado; se si ripete, guarda le righe dell'engine |
 | Strategia …: errore interno nel calcolo dei segnali | il calcolo è fallito; riprova da solo | se si ripete, mandami le ultime righe dell'engine |
 | … errori consecutivi dall'exchange: niente nuovi ingressi per 15 minuti | Binance risponde male | niente: riparte da solo |
 | 🛑 KILL SWITCH (perdita su 24 ore o su 7 giorni) | persi più del 3% in 24 ore o del 6% in 7 giorni | niente: gli ingressi ripartono da soli (vedi il passo 6) |
@@ -329,6 +367,7 @@ Le notifiche, e cosa fare:
 | ⚠️ L'engine non dà segni di vita | engine bloccato o spento | passo 6 |
 | ⚠️ Il bot Telegram non dà segni di vita | processo telegram fermo | passo 6 |
 | 🛑 Database irraggiungibile | il database non risponde | passo 6 |
+| ⚠️ Non ho potuto verificare i permessi della chiave API | solo in live: all'avvio Binance non ha risposto al controllo della chiave | niente se capita una volta; se si ripete, scrivimi |
 
 ## 6. Se qualcosa va storto
 
@@ -353,22 +392,33 @@ potrebbe aprire solo trade sempre più piccoli. Non si toglie da solo. Prima di 
 `/resume` chiede due conferme: il massimo dell'equity riparte da quel momento, quindi da lì il bot
 può perdere un altro 15%.
 
-**L'engine non dà segni di vita.** Sul VPS leggi le sue ultime righe:
+**L'engine non dà segni di vita.** Sul VPS guarda lo stato dei container:
 
 ```bash
-tmux capture-pane -p -J -t ksb:engine -S -60
+docker compose ps
 ```
 
-Se in fondo c'è di nuovo il prompt `root@…`, l'engine è terminato: mandami le righe prima del
-prompt. Poi riavvialo, o fermalo e riavvialo se è acceso ma bloccato, come in «Riavviare un solo
-processo» (passo 2). All'avvio l'engine si riallinea con l'exchange prima di accettare nuovi
-ingressi.
+- `Restarting`: l'engine si ferma appena partito e Docker lo riavvia di continuo. Mandami le sue
+  ultime righe:
+
+  ```bash
+  docker compose logs --tail 60 engine
+  ```
+
+- `Up` ma nessun segno di vita: in fondo alle righe qui sopra c'è `waiting_for_unlock`? Allora il
+  VPS si è riavviato: passo 2. Altrimenti l'engine è bloccato: mandami le righe e riavvialo.
+
+  ```bash
+  docker compose restart engine
+  ```
+
+All'avvio l'engine si riallinea con l'exchange prima di accettare nuovi ingressi.
 
 **Il bot Telegram non dà segni di vita.** Il guardian ti avvisa lo stesso: i suoi allarmi non
-passano dal bot. Leggi le ultime righe della finestra `telegram` e riavvialo allo stesso modo.
+passano dal bot. Guarda allo stesso modo, con `telegram` al posto di `engine`.
 
 **Database irraggiungibile.** Il guardian ha già cancellato gli ordini d'ingresso in attesa; le
-posizioni restano protette dagli stop. Se il database è PostgreSQL sul VPS, guarda se è acceso:
+posizioni restano protette dagli stop. Guarda se PostgreSQL è acceso:
 
 ```bash
 systemctl status postgresql
@@ -382,14 +432,7 @@ systemctl start postgresql
 
 Poi scrivimi: un database che si spegne da solo va capito.
 
-**Il VPS si spegne o si riavvia.** I processi si fermano. Le posizioni:
-
-- in paper gli stop li simula il bot: con l'engine spento non scattano. Quando l'engine riparte,
-  uno stop superato nel frattempo si chiude al prezzo di quel momento, anche peggiore. Nessun soldo
-  vero in gioco;
-- in testnet e in live gli stop sono ordini veri su Binance: scattano anche con il VPS spento.
-
-Quando il VPS torna su, rifai il passo 2.
+**Il VPS si spegne o si riavvia.** Passo 2.
 
 **Binance in manutenzione o lento.** Dopo una serie di errori il bot sospende i nuovi ingressi per
 15 minuti, ti avvisa e poi riprova da solo. Niente da fare.
@@ -402,7 +445,12 @@ Quando il VPS torna su, rifai il passo 2.
 df -h /
 ```
 
-La colonna `Use%` deve restare sotto l'80%.
+La colonna `Use%` deve restare sotto l'80%. E i backup: deve comparire una riga
+`backup riuscito` per ogni giorno.
+
+```bash
+journalctl -t ksb-backup --since "8 days ago"
+```
 
 **Ogni mese, l'ultimo giorno** (15 minuti): confronta il paper con il backtest. È il controllo più
 importante prima del live: dice se il bot dal vivo fa quello che la strategia fa sulla carta.
@@ -417,6 +465,24 @@ importante prima del live: dice se il bot dal vivo fa quello che la strategia fa
    che parte da 10.000 USDC. Differenze grandi, o sempre nella stessa direzione, no: in quel caso
    mandami i due messaggi.
 
+Solo per dicembre 2026 usa `21d` invece di `30d`: paper e `trend` sono partiti il 10.
+
+**Ogni mese, anche**: una copia del backup sul tuo PC, così sopravvive anche alla perdita del VPS.
+Sul VPS guarda i nomi dei backup e scegli l'ultimo:
+
+```bash
+ls /var/backups/ksb
+```
+
+**Sul PC**, sostituisci `NOME` con quel nome (per esempio `ksb-20270131-062512`); la copia finisce
+nella cartella in cui si trova PowerShell:
+
+```powershell
+scp -r root@IP_DEL_VPS:/var/backups/ksb/NOME .
+```
+
+Il file dei segreti nel backup è cifrato: senza la passphrase non serve a nessuno.
+
 **Ogni 6 mesi** (la prossima volta a giugno 2027): l'analisi walk-forward ricontrolla le strategie
 sui dati nuovi. Richiede circa 600 MB di RAM: sul VPS controlla prima che la colonna `available` di
 questo comando sia sopra 1000:
@@ -425,64 +491,135 @@ questo comando sia sopra 1000:
 free -m
 ```
 
-Poi:
+Poi aggiorna le candele e lancia l'analisi, a bassa priorità per non disturbare il bot:
 
 ```bash
-ksb data download
+docker compose run --rm ksb data download
 ```
 
 ```bash
-nice ksb walkforward
+docker compose run --rm --entrypoint nice ksb -n 10 python -m ksb.cli walkforward
 ```
 
 Il report finisce in `reports/walkforward-DATA-ORA/report.md`. Prima di cambiare i parametri nel
 file, mandami la classifica e la sezione «Parametri per l'uso dal vivo»: li valutiamo insieme.
-L'analisi gira anche sul PC (senza `nice`), se il VPS ha poca memoria.
 
-**A ogni nuova versione** che ti consegno: rifai il passo 1 (dal punto 2) e il passo 2.
+## 8. Aggiornamenti
 
-## 8. Verso il conto reale
+A ogni nuova versione che ti consegno, **sul VPS**:
 
-Questa parte **arriva con la Fase 5**: i comandi esatti li scriverò lì. Qui l'elenco, per sapere
-cosa aspettarti. **Non creare ancora la chiave API del conto reale**: serve solo all'ultimo passo,
-e una chiave che non esiste non può essere rubata.
+```bash
+cd ~/signalsbot
+```
 
-Cosa porta la Fase 5:
+```bash
+git pull --ff-only origin main
+```
 
-- Docker: i processi partono da soli e ripartono se cadono, senza tmux;
-- segreti cifrati su disco: dopo ogni riavvio del VPS il bot resta fermo finché non lo sblocchi con
-  `ksb unlock` e la tua passphrase;
-- controllo automatico dei permessi della chiave Binance: se la chiave può prelevare, il live viene
-  rifiutato;
-- modalità live con doppia conferma e controlli prima del live;
-- la guida d'installazione completa del VPS, con backup del database e orologio sincronizzato.
+```bash
+docker compose build --pull
+```
 
-Checklist prima del live (la versione definitiva sarà nel README della Fase 5):
+Poi ferma il bot, aggiorna il database e riavvia:
 
-1. Almeno due mesi di paper senza anomalie non spiegate, con i confronti mensili a posto.
-2. La prova sul testnet ripetuta con la versione finale: tutti i controlli superati.
-3. La chiave API del conto reale, creata su Binance con:
-   - lettura e trading spot abilitati;
-   - **prelievi disattivati**;
-   - **accesso limitato all'IP del VPS**, lo stesso che usi in `ssh root@IP_DEL_VPS` (in Gestione
-     API, «Modifica restrizioni», poi l'opzione che limita l'accesso agli IP attendibili; i nomi
-     delle voci possono cambiare un po').
+```bash
+docker compose stop
+```
 
-   Con l'IP limitato, una chiave rubata non funziona fuori dal tuo VPS.
-4. `trend` spenta, salvo una decisione diversa presa con i dati del paper.
-5. Un capitale piccolo all'inizio e, se vuoi (lo consiglio), il rischio per trade allo 0,5% nelle
-   prime settimane: `/risk risk_per_trade_pct 0.5`.
-6. Il passaggio a live con `/mode live` e la doppia conferma.
-7. Sui primi trade reali: controlla che la quantità in `/positions` sia quella che vedi su Binance.
-   Binance trattiene la commissione d'acquisto nella moneta comprata (compri 0,01 BTC, ne ricevi
-   0,00999): il bot ne tiene conto, ma va verificato con i trade veri. Se c'è differenza, `/pause`
-   e scrivimi.
-8. Le prime due settimane: `/status` e il report giornaliero ogni giorno.
+```bash
+docker compose run --rm ksb db upgrade
+```
 
-Tempi, con l'incertezza che hanno:
+```bash
+docker compose up -d
+```
 
-- la Fase 5 è una fase di sviluppo come le precedenti, più la tua installazione sul VPS seguendo il
-  README;
-- i due mesi di paper possono correre già da adesso, in parallelo;
-- `rotation` può restare senza trade per mesi se BTC resta sotto la media a 200 giorni: anche dal
-  vivo, finché il mercato è così, non comprerebbe nulla.
+`db upgrade` dice `Database già aggiornato` quando la versione nuova non cambia il database. Se una
+versione richiede altro (per esempio una voce nuova nelle impostazioni), te lo scrivo io.
+
+Una volta al mese, anche senza versioni nuove, aggiorna il sistema e l'immagine con le correzioni
+di sicurezza: `apt update`, poi `apt upgrade -y`, poi i comandi qui sopra da `build --pull`.
+
+## 9. Verso il conto reale
+
+Il live non prima di metà febbraio 2027. **Non creare ancora la chiave API del conto reale**: serve
+solo al punto 4, e una chiave che non esiste non può essere rubata.
+
+1. **Almeno due mesi di paper** senza anomalie non spiegate, con i confronti mensili a posto.
+
+2. **La prova sul testnet ripetuta** con la versione finale. Se le chiavi del testnet non sono già
+   nel file cifrato (le avevi in `.env` per la prova della Fase 2), aggiungile: il comando chiede
+   la passphrase, poi le due chiavi (incolla e premi Invio, non si vedono).
+
+   ```bash
+   docker compose run --rm ksb secrets set KSB_BINANCE_TESTNET_API_KEY KSB_BINANCE_TESTNET_API_SECRET
+   ```
+
+   ```bash
+   docker compose run --rm ksb unlock
+   ```
+
+   ```bash
+   docker compose run --rm --entrypoint python ksb scripts/testnet_smoke.py --config config/settings.yaml
+   ```
+
+   Alla fine deve dire che tutti i controlli sono superati. Se no, mandami tutto l'output.
+
+3. **Su Binance, il pagamento delle commissioni in BNB spento** (nel pannello del conto, la voce
+   che usa BNB per pagare le commissioni con lo sconto). Il bot conta le commissioni nella moneta
+   del trade: con BNB i conti non tornerebbero.
+
+4. **La chiave API del conto reale.** Su Binance, in Gestione API, crea una chiave (tipo generato
+   dal sistema). Poi, in «Modifica restrizioni»:
+   - **abilitati solo** la lettura e il trading spot; tutto il resto spento, **prelievi
+     compresi**;
+   - **accesso limitato agli IP attendibili**, con l'IP del VPS (lo stesso di
+     `ssh root@IP_DEL_VPS`). Con l'IP limitato, una chiave rubata non funziona fuori dal tuo VPS.
+
+   Le voci una per una sono nel README, sezione «Chiave API di Binance». Copia API key e secret: il
+   secret si vede una volta sola. Mettili nel file cifrato e riavvia engine e guardian perché li
+   leggano:
+
+   ```bash
+   docker compose run --rm ksb secrets set KSB_BINANCE_API_KEY KSB_BINANCE_API_SECRET
+   ```
+
+   ```bash
+   docker compose run --rm ksb unlock
+   ```
+
+   ```bash
+   docker compose restart engine guardian
+   ```
+
+   Il bot controlla i permessi della chiave prima di passare a live e a ogni avvio in live: se la
+   chiave può prelevare, o non è limitata a un IP, il live viene rifiutato con il motivo.
+
+5. **`trend` spenta**, salvo una decisione diversa presa con i dati del paper: `/strategies`.
+
+6. **Rischio ridotto nelle prime settimane** (lo consiglio): `/risk risk_per_trade_pct 0.5`.
+
+7. **Niente di aperto in paper.** Il cambio di modalità è rifiutato se ci sono posizioni o ordini
+   aperti: chiudili con `/closeall` e aspetta gli esiti.
+
+8. **Il passaggio a live**: `/mode live` su Telegram, con due conferme. Prima di cambiare, l'engine
+   controlla permessi della chiave, simboli e saldo del conto: se qualcosa non va rifiuta e ti
+   scrive il motivo, e il bot resta in paper. Se tutto è a posto, ti scrive anche il capitale
+   assegnato al bot in live: zero.
+
+9. **Il capitale**: quanto il bot può usare, mai oltre il saldo libero in USDC del conto. Comincia
+   piccolo. Il comando mostra il saldo e chiede conferma:
+
+   ```bash
+   docker compose run --rm ksb capital deposit IMPORTO
+   ```
+
+10. **Sui primi trade reali**: controlla che la quantità in `/positions` sia quella che vedi su
+    Binance. Binance trattiene la commissione d'acquisto nella moneta comprata (compri 0,01 BTC,
+    ne ricevi 0,00999): il bot ne tiene conto, ma va verificato con i trade veri. Se c'è
+    differenza, `/pause` e scrivimi.
+
+11. **Le prime due settimane**: `/status` e il report giornaliero ogni giorno.
+
+Tempi, con l'incertezza che hanno: `rotation` può restare senza trade per mesi se BTC resta sotto
+la media a 200 giorni. Anche dal vivo, finché il mercato è così, non comprerebbe nulla.

@@ -3,6 +3,8 @@
     ksb secrets set [NAME...] | import FILE   the encrypted secrets file
     ksb unlock                         decrypt the secrets into RAM for the processes
     ksb db upgrade                     create or migrate the schema (db init: the same)
+    ksb db copy FILE                   copy everything from a SQLite file into the configured,
+                                       empty database (moving to PostgreSQL)
     ksb engine | guardian | api        run a process until SIGTERM or Ctrl-C
     ksb telegram                       the Telegram bot, until SIGTERM or Ctrl-C
     ksb mode paper|testnet|live        change the mode (engine stopped, nothing open;
@@ -48,8 +50,8 @@ from typing import Protocol
 from ksb.config.settings import Secrets, Settings, load_settings
 from ksb.core.enums import Action, CapitalEventKind, EntryOrderType, Mode, SignalStatus, Timeframe
 from ksb.core.timeutil import Clock, SystemClock
-from ksb.db import migrate
-from ksb.db.session import DATABASE_DOWN, Database
+from ksb.db import migrate, transfer
+from ksb.db.session import DATABASE_DOWN, Database, make_engine
 from ksb.execution.adapters.base import ExchangeError
 from ksb.guardian.service import DirectAlerts
 from ksb.observability import messages
@@ -76,6 +78,7 @@ VERDICTS = {  # final statuses of a signal
 }
 NUMBER = re.compile(r"^\d{1,20}(\.\d{1,18})?$")  # no sign, no exponent: "1e5" is a typo here
 WAITING = ("engine", "guardian", "telegram", "api")  # processes that wait for ksb unlock
+LOCKED = ("engine", "guardian", "telegram")  # the processes that hold a lock on the database
 UNLOCK_POLL_SECONDS = 2.0
 UNLOCK_LOG_SECONDS = 600.0
 
@@ -274,6 +277,54 @@ def cmd_db_upgrade(args: argparse.Namespace, secrets: Secrets) -> int:
         "current": f"Database già aggiornato (revisione {result.after}).",
     }
     print(f"{done[result.how]} Modalità: {factory.read_mode(db).value}.")
+    return EXIT_OK
+
+
+def cmd_db_copy(args: argparse.Namespace, secrets: Secrets) -> int:
+    """Everything from a SQLite file into the configured database, which must be empty."""
+    path = Path(args.source)
+    if not path.is_file():
+        raise admin.Refused(f"file non trovato: {path}")
+    target = factory.open_database(secrets)
+    url = target.engine.url
+    if url.get_backend_name() == "sqlite" and Path(url.database or "").resolve() == path.resolve():
+        raise admin.Refused(
+            f"{path} è il database configurato: la copia va verso un altro database "
+            "(KSB_DATABASE_URL)"
+        )
+    source = make_engine(f"sqlite:///{path}")
+    held = []
+    try:
+        for where, engine in (("di origine", source), ("di destinazione", target.engine)):
+            for name in LOCKED:
+                lock = lock_for(engine, name)
+                try:
+                    taken = lock.acquire()
+                except OSError as exc:
+                    raise admin.Refused(
+                        f"non posso usare i file accanto a {path} ({exc.strerror}): la cartella "
+                        f"{path.parent} e i suoi file devono essere dell'utente che lancia il "
+                        f"comando (uid {os.getuid()})"
+                    ) from None
+                if not taken:
+                    raise admin.Refused(
+                        f"sul database {where} è ancora acceso il processo {name}: fermalo "
+                        "prima della copia"
+                    )
+                held.append(lock)
+        copied = transfer.copy_database(source, target.engine)
+    except transfer.CopyRefused as exc:
+        raise admin.Refused(str(exc)) from None
+    finally:
+        for lock in reversed(held):
+            lock.release()
+        source.dispose()
+    target.ensure_system_state()
+    tables = ", ".join(f"{name} {count}" for name, count in copied.rows.items() if count)
+    print(f"Copia riuscita da {path}: {copied.total} righe ({tables or 'nessuna'}).")
+    mode = factory.read_mode(target).value
+    print(f"Database pronto (revisione {migrate.head()}). Modalità: {mode}.")
+    print(f"{path} resta com'è: tienilo finché il bot non gira bene sul database nuovo.")
     return EXIT_OK
 
 
@@ -594,6 +645,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("init", "come upgrade (nome di prima)"),
     ):
         db.add_parser(name, help=text).set_defaults(handler=cmd_db_upgrade)
+    copy = db.add_parser(
+        "copy", help="copia tutti i dati da un file SQLite nel database configurato, vuoto"
+    )
+    copy.add_argument("source", metavar="FILE", help="il file SQLite, es. data/ksb.db")
+    copy.set_defaults(handler=cmd_db_copy)
 
     for name, text, run in (
         ("engine", "avvia l'engine", cmd_engine),
