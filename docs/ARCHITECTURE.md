@@ -717,6 +717,7 @@ con `/mode paper|testnet|live` (§5.8).
 | VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; nessun allarme automatico, perché il monitor esterno non è previsto (§11) |
 | Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
 | Database irraggiungibile | errori di connessione | nessun ordine, perché non si può salvare prima di inviare; il guardian dà l'allarme e cancella gli ingressi |
+| PostgreSQL riavviato (aggiornamento di sistema) | lock perso: `lock_lost` nei log | il processo si ferma, aspetta 30 secondi e riparte da capo. Al riavvio del VPS non succede: Docker parte dopo PostgreSQL e si ferma prima (`docker/ksb-docker.conf`) |
 | Telegram irraggiungibile | errori di invio | notifiche in coda, ritentate con pause crescenti; trading e kill switch non dipendono da Telegram |
 | Bot Telegram fermo | heartbeat `telegram`, controllato dal guardian | allarme diretto dal guardian; le notifiche aspettano nel database; trading e kill switch proseguono |
 | Comando arrivato in ritardo (bot fermo, rete) | data del messaggio | ignorato oltre 60 secondi, tranne /pause |
@@ -768,7 +769,8 @@ signalsbot/
 │                            walk-forward, report e grafici                      (F4)
 ├── tests/                   un test per modulo; support/ con exchange simulato,
 │                            Binance finto (HTTP) e orologio controllabile
-└── docker/                  Dockerfile, dipendenze con hash, cartelle in RAM    (F5)
+└── docker/                  Dockerfile, dipendenze con hash, cartelle in RAM,
+                             Docker avviato dopo PostgreSQL                      (F5)
 ```
 
 ## 10. Fuori dalla v1, di proposito

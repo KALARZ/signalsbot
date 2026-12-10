@@ -18,19 +18,25 @@ comandi `docker compose` funzionano solo dentro la cartella del bot: appena coll
 - Le fasi 1–5 sono completate. Il bot riceve segnali dalle sue strategie (o da TradingView), li
   controlla, calcola il rischio, apre le posizioni e le protegge con gli stop. Si ferma da solo se
   perde troppo, e si comanda da Telegram.
-- La Fase 5 cambia come il bot è installato, non come decide i trade:
+- Dal 10 dicembre 2026 il bot è installato come prevede la Fase 5 (passo 1, fatto):
   - i processi girano in Docker: partono da soli e ripartono se cadono, senza tmux;
   - i segreti (token di Telegram, chiavi di Binance, password del database) stanno in un file
     cifrato. Dopo ogni riavvio del VPS il bot resta fermo finché non lo sblocchi con la tua
-    passphrase;
-  - il database passa dal file SQLite `data/ksb.db` a PostgreSQL, con tutto lo storico del paper;
+    passphrase (passo 2);
+  - il database è PostgreSQL, con tutto lo storico del paper;
   - il live esiste, ma parte solo dopo i controlli del passo 9 e con due conferme. Finché non lo
     decidi tu, il bot resta in paper.
-- In paper girano `rotation` e `trend` dal 10 dicembre 2026. `rotation` non compra finché BTC resta
-  sotto la sua media a 200 giorni; `trend` è accesa solo per collaudare il percorso completo
-  (passo 4).
+- In paper sono accese tre strategie:
+  - `manual`: i segnali che mandi tu (`ksb signal inject`). È accesa di serie e da sola non fa
+    niente;
+  - `rotation`: non compra finché BTC resta sotto la sua media a 200 giorni;
+  - `trend`: accesa la sera del 10 dicembre per collaudare il percorso completo (passo 4).
+- Prossimo passo: l'aggiornamento del 10 dicembre (passo 8, «Una volta sola»).
 
-## 1. Passa a Docker (una volta, circa 30 minuti)
+## 1. Passa a Docker (fatto il 10 dicembre 2026)
+
+Fatto: resta qui come riferimento. Per installare il bot su un VPS nuovo segui
+[INSTALL.md](INSTALL.md).
 
 Fino al punto 10 il bot vecchio resta acceso; da lì è fermo per qualche minuto. Le posizioni aperte
 in paper non si perdono: passano nel database nuovo e il bot le ritrova quando riparte.
@@ -67,8 +73,11 @@ ssh root@IP_DEL_VPS
    ```
 
    ```bash
-   apt install -y docker.io docker-compose-v2 postgresql
+   apt install -y docker.io docker-compose-v2 docker-buildx postgresql
    ```
+
+   Se compare una finestra (per esempio «Pending kernel upgrade», o l'elenco dei servizi da
+   riavviare), premi Invio: va bene la scelta proposta.
 
    Controlla che Docker risponda. Deve stampare `Docker Compose version` seguito da un numero:
 
@@ -90,8 +99,8 @@ ssh root@IP_DEL_VPS
    Da qui al punto 14 non usare `/backtest` su Telegram: il bot vecchio lo lancerebbe con il codice
    nuovo e risponderebbe con un errore (senza danni).
 
-5. Costruisci l'immagine del bot. La prima volta ci vogliono alcuni minuti; alla fine compaiono
-   righe con `Built`:
+5. Costruisci l'immagine del bot. La prima volta ci vogliono alcuni minuti; alla fine compare una
+   riga con `Built`:
 
    ```bash
    docker compose build --pull
@@ -106,6 +115,9 @@ ssh root@IP_DEL_VPS
    ```bash
    systemd-tmpfiles --create /etc/tmpfiles.d/ksb.conf
    ```
+
+   L'ordine di avvio: Docker parte dopo PostgreSQL e si ferma prima (passo 8, «Una volta sola»,
+   punto 3).
 
    Quella del file cifrato, leggibile solo dal bot:
 
@@ -246,8 +258,14 @@ ssh root@IP_DEL_VPS
 
 15. Su Telegram:
     - `/status`: modalità PAPER, engine, guardian e telegram attivi;
-    - `/strategies`: `rotation` e `trend` accese, come prima;
+    - `/strategies`: accese le stesse di prima (il 10 dicembre: `manual` e `rotation`);
     - `/positions`: le stesse posizioni di prima.
+
+    Subito dopo l'avvio possono arrivare due avvisi del guardian: «⚠️ L'engine non dà segni di
+    vita da … secondi» e «⚠️ Il bot Telegram non dà segni di vita …». Sono normali se entro un
+    paio di minuti seguono «✅ L'engine è di nuovo attivo» e «✅ Il bot Telegram è di nuovo
+    attivo»: il guardian è partito per primo e ha visto l'ultimo segno di vita di prima dello
+    stop.
 
 16. Se tutto torna, cancella `.env`: i segreti adesso sono solo nel file cifrato.
 
@@ -290,7 +308,10 @@ cd ~/signalsbot
 docker compose run --rm ksb unlock
 ```
 
-Entro pochi secondi i processi partono. Controlla con `/status` su Telegram.
+Entro pochi secondi i processi partono. Controlla con `/status` su Telegram. Subito dopo lo sblocco
+possono arrivare «⚠️ L'engine non dà segni di vita…» e «⚠️ Il bot Telegram non dà segni di
+vita…»: sono normali se entro un paio di minuti seguono i «✅ … di nuovo attivo». Il guardian
+parte per primo e vede l'ultimo segno di vita di prima del riavvio.
 
 Come accorgerti di un riavvio: il report delle 08:00 non arriva, oppure il provider ti scrive per
 una manutenzione. In quel caso collegati e guarda le ultime righe dell'engine:
@@ -320,7 +341,7 @@ Mentre il bot è fermo, le posizioni:
    punto 14).
 2. Su Telegram:
    - `/status`: modalità PAPER, ingressi consentiti, processi engine, guardian e telegram attivi;
-   - `/strategies`: `rotation` accesa;
+   - `/strategies`: accese quelle che hai scelto (oggi `manual`, `rotation` e `trend`, passo 4);
    - `/backtest rotation tutti 1d 6m`: entro un paio di minuti arriva il report con il grafico.
 3. **Sul VPS**, controlla che l'orologio sia sincronizzato (Binance rifiuta gli ordini con l'ora
    sbagliata):
@@ -364,8 +385,8 @@ Le notifiche, e cosa fare:
 | … errori consecutivi dall'exchange: niente nuovi ingressi per 15 minuti | Binance risponde male | niente: riparte da solo |
 | 🛑 KILL SWITCH (perdita su 24 ore o su 7 giorni) | persi più del 3% in 24 ore o del 6% in 7 giorni | niente: gli ingressi ripartono da soli (vedi il passo 6) |
 | 🛑 KILL SWITCH (drawdown dal massimo, o drawdown a meno di mezzo trade dal limite) | equity scesa del 15% dal massimo, o quasi | il bot resta fermo finché non decidi tu (passo 6) |
-| ⚠️ L'engine non dà segni di vita | engine bloccato o spento | passo 6 |
-| ⚠️ Il bot Telegram non dà segni di vita | processo telegram fermo | passo 6 |
+| ⚠️ L'engine non dà segni di vita | engine bloccato o spento; subito dopo un avvio o uno sblocco è normale, se segue «✅ L'engine è di nuovo attivo» | passo 6, se il ✅ non arriva entro 5 minuti |
+| ⚠️ Il bot Telegram non dà segni di vita | processo telegram fermo; subito dopo un avvio o uno sblocco è normale, se segue «✅ Il bot Telegram è di nuovo attivo» | passo 6, se il ✅ non arriva entro 5 minuti |
 | 🛑 Database irraggiungibile | il database non risponde | passo 6 |
 | ⚠️ Non ho potuto verificare i permessi della chiave API | solo in live: all'avvio Binance non ha risposto al controllo della chiave | niente se capita una volta; se si ripete, scrivimi |
 
@@ -547,6 +568,85 @@ Una volta al mese, anche senza versioni nuove, aggiorna il sistema e l'immagine 
 di sicurezza: `apt update`, poi `apt upgrade -y`, poi i comandi qui sopra da `build --pull`. Se al
 login compare `*** System restart required ***`, riavvia il VPS con `reboot` quando ti è comodo,
 poi sblocca (passo 2).
+
+Durante `apt upgrade` può comparire una finestra (per esempio «Pending kernel upgrade», o l'elenco
+dei servizi da riavviare): premi Invio, va bene la scelta proposta. Se l'aggiornamento riavvia
+PostgreSQL, nelle righe dell'engine compare `lock_lost`: il bot si ferma 30 secondi e riparte da
+solo.
+
+### Una volta sola: l'aggiornamento del 10 dicembre 2026
+
+Corregge tre cose viste nel passaggio a Docker:
+
+- la prima costruzione dell'immagine poteva fallire con `image "docker.io/library/ksb:local":
+  already exists`: adesso l'immagine si costruisce una volta sola;
+- al riavvio del VPS PostgreSQL si fermava prima del bot: adesso Docker parte dopo PostgreSQL e si
+  ferma prima;
+- il guardian, quando si ferma, adesso lo scrive (in `/status` risultava acceso).
+
+**Sul VPS:**
+
+1. Scarica la versione nuova:
+
+   ```bash
+   cd ~/signalsbot
+   ```
+
+   ```bash
+   git pull --ff-only origin main
+   ```
+
+2. Installa il componente con cui Docker costruisce le immagini. Senza, a ogni costruzione compare
+   l'avviso `buildx isn't installed`, e le prossime versioni di Docker Compose non sapranno più
+   farne a meno. Se compare una finestra, premi Invio:
+
+   ```bash
+   apt install -y docker-buildx
+   ```
+
+3. Fai partire Docker dopo PostgreSQL e fermarlo prima:
+
+   ```bash
+   install -D -m 644 docker/ksb-docker.conf /etc/systemd/system/docker.service.d/ksb.conf
+   ```
+
+   ```bash
+   systemctl daemon-reload
+   ```
+
+   Controlla. Deve stampare `postgresql.service`:
+
+   ```bash
+   systemctl show docker -p After | grep -o postgresql.service
+   ```
+
+4. Costruisci l'immagine nuova (alla fine compare una riga con `Built`), ferma il bot, aggiorna il
+   database (deve dire `Database già aggiornato`) e riavvia:
+
+   ```bash
+   docker compose build --pull
+   ```
+
+   ```bash
+   docker compose stop
+   ```
+
+   ```bash
+   docker compose run --rm ksb db upgrade
+   ```
+
+   ```bash
+   docker compose up -d
+   ```
+
+5. Cancella l'immagine vecchia:
+
+   ```bash
+   docker image prune -f
+   ```
+
+6. Su Telegram, `/status`: modalità PAPER, engine, guardian e telegram attivi. Se arrivano gli
+   avvisi «⚠️ … non dà segni di vita» seguiti dai «✅ … di nuovo attivo», sono normali (passo 2).
 
 ## 9. Verso il conto reale
 

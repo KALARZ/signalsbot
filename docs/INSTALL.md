@@ -33,8 +33,11 @@ apt update
 apt upgrade -y
 ```
 
+Se durante l'aggiornamento compare una finestra (per esempio «Pending kernel upgrade», o l'elenco
+dei servizi da riavviare), premi Invio: va bene la scelta proposta.
+
 ```bash
-apt install -y docker.io docker-compose-v2 postgresql git ufw cron
+apt install -y docker.io docker-compose-v2 docker-buildx postgresql git ufw cron
 ```
 
 Controlla che Docker risponda. Deve stampare `Docker Compose version` seguito da un numero:
@@ -145,6 +148,9 @@ Non attivare il riavvio automatico dopo gli aggiornamenti: dopo un riavvio il bo
 finché non lo sblocchi. Quando Ubuntu chiede un riavvio (al login compare `*** System restart
 required ***`), riavvia tu, poi sblocca (vedi [Dopo un riavvio](#dopo-un-riavvio)).
 
+Quando un aggiornamento riavvia PostgreSQL, i processi del bot perdono il database per un momento:
+nelle loro righe compare `lock_lost`, poi aspettano 30 secondi e ripartono da soli.
+
 L'orologio deve essere sincronizzato: Binance rifiuta gli ordini con l'ora sbagliata. Deve
 comparire `System clock synchronized: yes` e `NTP service: active`:
 
@@ -196,6 +202,23 @@ cp docker/ksb-tmpfiles.conf /etc/tmpfiles.d/ksb.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/ksb.conf
 ```
 
+L'ordine di avvio: Docker, e con lui il bot, parte dopo PostgreSQL e si ferma prima. Così a ogni
+riavvio del VPS i processi si fermano mentre il database risponde ancora:
+
+```bash
+install -D -m 644 docker/ksb-docker.conf /etc/systemd/system/docker.service.d/ksb.conf
+```
+
+```bash
+systemctl daemon-reload
+```
+
+Controlla. Deve stampare `postgresql.service`:
+
+```bash
+systemctl show docker -p After | grep -o postgresql.service
+```
+
 Quella del file cifrato, leggibile solo dal bot (nei container il bot è l'utente 10001):
 
 ```bash
@@ -208,7 +231,7 @@ Quelle dei dati (conto paper, candele) e dei report:
 install -d -o 10001 -g 10001 data reports
 ```
 
-L'immagine del bot. La prima volta ci vogliono alcuni minuti; alla fine compaiono righe con
+L'immagine del bot. La prima volta ci vogliono alcuni minuti; alla fine compare una riga con
 `Built`:
 
 ```bash

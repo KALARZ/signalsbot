@@ -12,9 +12,6 @@
 
 x-ksb: &ksb
   image: ksb:local
-  build:
-    context: .
-    dockerfile: docker/Dockerfile
   init: true
   restart: unless-stopped
   network_mode: host
@@ -36,6 +33,11 @@ x-ksb: &ksb
 services:
   engine:
     <<: *ksb
+    # The only service that builds the image; the others run it. Three builds of one
+    # image in parallel can fail a first build with "image ... already exists".
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
     command: ["engine"]
     volumes:
       - ./config/settings.yaml:/app/config/settings.yaml:ro
