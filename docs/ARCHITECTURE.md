@@ -55,7 +55,7 @@ flowchart LR
     PR["Provider esterni<br/>webhook / API"]
   end
 
-  subgraph VPS["VPS in UE - docker compose"]
+  subgraph VPS["VPS in UE - processi in Docker Compose"]
     API["api<br/>FastAPI"]
     subgraph ENG["engine - unico scrittore di ordini"]
       SE["Strategy Engine"]
@@ -68,7 +68,7 @@ flowchart LR
     GD["guardian<br/>kill switch e watchdog"]
     TG["telegram<br/>bot e notifiche"]
     BT["backtest<br/>processo figlio del bot"]
-    DB[("PostgreSQL")]
+    DB[("PostgreSQL<br/>sul VPS, fuori da Docker")]
   end
 
   BX["Binance spot"]
@@ -96,8 +96,15 @@ flowchart LR
 
 Tutti i processi usano lo stesso pacchetto Python (`ksb`) e la stessa immagine Docker, con
 entrypoint diversi: `ksb engine`, `ksb guardian`, `ksb api` e `ksb telegram`. Lo stesso comando
-`ksb` offre anche le operazioni da terminale (modalità, capitale, stato, dati storici, backtest:
-vedi il README).
+`ksb` offre anche le operazioni da terminale (segreti, database, modalità, capitale, stato, dati
+storici, backtest: vedi il README), lanciate con `docker compose run --rm ksb`.
+
+Sul VPS i processi girano con Docker Compose (`compose.yaml`): un container per processo, utente
+non privilegiato, filesystem in sola lettura, nessuna capability, rete dell'host (PostgreSQL e
+l'API ascoltano solo su 127.0.0.1). Docker li riavvia se cadono e all'avvio del VPS, dove aspettano
+lo sblocco dei segreti (§7). PostgreSQL sta sul VPS fuori da Docker: lo installa e lo aggiorna
+Ubuntu, e il backup giornaliero lo legge con `pg_dump`. Installazione, aggiornamenti e ripristino:
+[INSTALL.md](INSTALL.md).
 
 | Processo | Contiene | Perché è separato |
 |---|---|---|
@@ -106,7 +113,7 @@ vedi il README).
 | `telegram` | bot (polling), conferme, invio delle notifiche, report giornaliero | Il pannello di controllo non deve dipendere dall'engine; non ha le chiavi dell'exchange |
 | `api` | webhook FastAPI per TradingView e provider | È l'unico processo raggiungibile da Internet: **spento di default** |
 | backtest | un backtest lanciato con /backtest: processo figlio di `telegram`, che dura quanto il calcolo | Calcolo pesante: gira a parte, a bassa priorità, senza segreti e per al massimo 10 minuti (§5.8) |
-| `postgres` | database | Unica fonte di verità |
+| PostgreSQL | database, sul VPS ma fuori da Docker; raggiungibile solo da 127.0.0.1 | Unica fonte di verità |
 
 I processi comunicano solo attraverso PostgreSQL: l'engine controlla le tabelle ogni 2 secondi
 (polling, senza `LISTEN/NOTIFY`, che non aggiungerebbe nulla con qualche segnale all'ora). Niente
@@ -587,9 +594,9 @@ Elenco dei comandi e procedura per creare il bot nel README. Qui le scelte di pr
 - **Conferme.** Pulsanti con un token casuale monouso, validi 60 secondi e solo per chi ha dato il
   comando. Ogni passo (confermato, in coda, preso, scaduto, annullato) è un aggiornamento
   condizionale: due tocchi, o un tocco e la scadenza, non possono riuscire entrambi. Servono per
-  /close, /closeall, /risk, /resume e l'accensione di una strategia; il blocco per drawdown ne vuole
-  due, e così sarà /mode live (Fase 5), preceduto dai controlli pre-live (§7). /cancel e /mode tra
-  paper e testnet non chiedono conferma: l'engine ricontrolla tutto prima di eseguirli.
+  /close, /closeall, /risk, /resume e l'accensione di una strategia; il blocco per drawdown e
+  /mode live ne vogliono due, e /mode live passa poi dai controlli pre-live (§6). /cancel e /mode
+  tra paper e testnet non chiedono conferma: l'engine ricontrolla tutto prima di eseguirli.
 - **/resume** mostra i blocchi in vigore e toglie solo quelli confermati: un blocco comparso dopo la
   domanda resta, e va visto e confermato con un nuovo /resume. I limiti ripartono come in §5.3.
 - **Comandi in ritardo.** Un comando che arriva al bot più di 60 secondi dopo essere stato scritto
@@ -597,7 +604,8 @@ Elenco dei comandi e procedura per creare il bot nel README. Qui le scelte di pr
 - **Cambio di modalità** solo senza posizioni né ordini aperti nella modalità corrente: niente
   posizioni paper orfane, né posizioni live lasciate senza gestione. Lo esegue l'engine: controlla
   che l'exchange della nuova modalità risponda e quoti il paniere, cambia la modalità, poi si
-  ricostruisce; il guardian si adegua da solo. Da terminale resta `ksb mode`, a engine fermo.
+  ricostruisce; il guardian si adegua da solo. Per live controlla anche i permessi della chiave
+  (§7). Da terminale resta `ksb mode`, a engine fermo.
 - /cancel non cancella gli ordini protettivi: per togliere uno stop si chiude la posizione con
   /close.
 - **/backtest** lancia `ksb backtest` in un processo figlio. Un calcolo lungo nello stesso processo
@@ -639,10 +647,17 @@ Elenco dei comandi e procedura per creare il bot nel README. Qui le scelte di pr
 
 Paper è la modalità predefinita. Sul testnet prezzi e liquidità spesso non sono realistici, quindi
 lì si collauda l'esecuzione ma non si giudicano le strategie. Da Telegram la modalità si cambia
-con `/mode paper|testnet` (§5.8).
+con `/mode paper|testnet|live` (§5.8).
 
-- **Live**: fino alla Fase 5 engine, guardian, CLI e bot lo rifiutano. Si abilita in Fase 5, insieme ai
-  controlli pre-live (§7); le chiavi del conto reale non vengono mai lette prima.
+- **Live**: da Telegram con `/mode live` e due conferme, o da terminale con `ksb mode live`, a
+  engine fermo, scrivendo a mano `live` e poi `denaro reale`. Prima del cambio: niente di aperto
+  nella modalità corrente, Binance risponde con le chiavi reali e quota tutto il paniere, la chiave
+  supera il controllo dei permessi (§7). Se un controllo non passa la modalità non cambia, e il
+  motivo arriva per iscritto. Il capitale live parte da zero e si registra con `ksb capital
+  deposit`, mai oltre il saldo libero del conto. A ogni avvio in live l'engine ricontrolla i
+  permessi: una chiave con permessi in più ne blocca l'avvio; se Binance non risponde al controllo,
+  l'engine parte e avvisa. Le chiavi del conto reale si leggono solo dal file cifrato, mai
+  dall'ambiente.
 - **Testnet**: usa solo le chiavi testnet (`KSB_BINANCE_TESTNET_API_KEY` e `_SECRET`), mai quelle
   reali. Il capitale del bot si registra con `ksb capital deposit`, che non permette di assegnare
   più del saldo libero del conto.
@@ -659,19 +674,34 @@ con `/mode paper|testnet` (§5.8).
 - **Segreti** (chiavi Binance, token Telegram, secret dei webhook, password del database) in un file
   cifrato con AES-256-GCM, con la chiave derivata dalla passphrase tramite scrypt. Dopo un riavvio
   del VPS lanci `ksb unlock` via SSH: i segreti decifrati restano solo in RAM (tmpfs) fino al
-  riavvio successivo. In sviluppo si usano variabili d'ambiente (elenco in `.env.example`). I
+  riavvio successivo. Ogni processo riceve solo quelli che usa, in una cartella sua
+  (`/run/ksb/<processo>`, montata in sola lettura nel suo container): le chiavi dell'exchange solo
+  engine e guardian, il token di Telegram solo il bot e il guardian, i secret dei webhook solo
+  l'API. In sviluppo si usano variabili d'ambiente (elenco in `.env.example`), tranne le chiavi del
+  conto reale, che stanno solo nel file cifrato. I
   segreti non passano mai dai log: un filtro maschera i loro valori ovunque compaiano, anche dentro
   i messaggi d'errore, e le firme delle richieste a Binance.
-- **Controlli pre-live** (proposta): prima di permettere `/mode live`, il bot verifica tramite l'API
-  di Binance che la chiave **non** abbia il permesso di prelievo e **abbia** la restrizione per IP.
-  Se uno dei due controlli fallisce, rifiuta il passaggio.
+- **Controlli pre-live**: prima del passaggio a live e a ogni avvio in live, il bot legge da
+  Binance le restrizioni della chiave (`/sapi/v1/account/apiRestrictions`). Servono lettura e
+  trading spot; la chiave è rifiutata se non è limitata per IP, se può prelevare, trasferire fondi,
+  usare margine, futures o opzioni, o se ha attivo un permesso che Binance dovesse aggiungere in
+  futuro. Se Binance non indica i permessi principali, la chiave è rifiutata lo stesso.
 - **Telegram**: whitelist di user ID, solo chat private, conferme monouso. Il token arriva solo
-  dall'ambiente e non compare nei log: le librerie (che scriverebbero l'URL, e nell'URL c'è il
+  dai segreti e non compare nei log: le librerie (che scriverebbero l'URL, e nell'URL c'è il
   token) loggano solo da WARNING in su, sempre filtrate. Il processo del bot non ha le chiavi
   dell'exchange.
 - **Webhook**, se attivati: HTTPS tramite reverse proxy, secret confrontato a tempo costante,
   validazione dello schema, limiti di dimensione e di frequenza, allowlist degli IP di TradingView.
-- **PostgreSQL** raggiungibile solo dalla rete interna di Docker.
+  Il reverse proxy non è ancora preparato: l'API è spenta e ascolta solo su 127.0.0.1.
+- **PostgreSQL** raggiungibile solo da 127.0.0.1, con un utente del bot che non è superutente e una
+  password casuale che sta solo nel file cifrato.
+- **Container**: utente non privilegiato, filesystem in sola lettura, nessuna capability,
+  `no-new-privileges`. Le dipendenze dell'immagine hanno versione e hash fissati
+  (`docker/requirements.lock`).
+- **VPS**: accesso SSH solo con chiave, firewall con solo SSH aperto, aggiornamenti di sicurezza
+  automatici, orologio sincronizzato ([INSTALL.md](INSTALL.md)).
+- **Backup** giornalieri in `/var/backups/ksb`, leggibili solo da root; il file dei segreti ci
+  entra cifrato.
 - **Repository**: nessun segreto nel codice; `.env` e file dei segreti sono esclusi da git.
 
 ## 8. Modalità di guasto
@@ -680,7 +710,9 @@ con `/mode paper|testnet` (§5.8).
 |---|---|---|
 | Ordine inviato, risposta persa | timeout, 5xx, errore di rete | stato `unknown`, ricerca per client ID, nessun reinvio cieco |
 | Engine in crash a metà flusso | heartbeat, riavvio di Docker | riconciliazione prima di operare; posizioni protette dagli stop |
-| Due engine sullo stesso database | lock esclusivo (advisory lock di PostgreSQL) | il secondo aspetta; chi perde il lock si ferma subito |
+| Due engine sullo stesso database | lock esclusivo (advisory lock di PostgreSQL; su SQLite, in sviluppo, un lock su file) | il secondo aspetta; chi perde il lock si ferma subito |
+| Database a una versione diversa da quella del codice | revisione dello schema, all'avvio | il processo non parte e dice di lanciare `ksb db upgrade` |
+| Chiave del conto reale con permessi in più | controllo dei permessi, all'avvio in live | l'engine non parte, allarme con il motivo; Docker lo riprova finché la chiave non è corretta |
 | Modalità cambiata mentre i processi girano | controllo a ogni passo | engine e guardian si ricostruiscono da capo, senza riavvio |
 | VPS riavviato | il bot resta in attesa della passphrase | gli stop sull'exchange proteggono; nessun allarme automatico, perché il monitor esterno non è previsto (§11) |
 | Binance irraggiungibile o errori in serie | errori consecutivi | circuit breaker, niente ingressi, allarme |
@@ -702,15 +734,18 @@ con `/mode paper|testnet` (§5.8).
 signalsbot/
 ├── pyproject.toml
 ├── README.md
-├── .env.example             nomi delle variabili d'ambiente, senza valori       (F2)
+├── compose.yaml             i processi in Docker Compose                        (F5)
+├── .env.example             nomi dei segreti, senza valori                      (F2)
 ├── config/                  settings.example.yaml; settings.yaml resta fuori da git (F2, F4)
 ├── docs/                    architettura, specifiche, strategie, runbook
 ├── schemas/                 JSON Schema del segnale ed esempi
-├── scripts/                 export dello schema, smoke test sul testnet         (F1, F2)
+├── scripts/                 export dello schema, smoke test sul testnet (F1, F2),
+│                            backup giornaliero (F5)
 ├── src/ksb/
 │   ├── cli.py               comando ksb: processi e operazioni da terminale     (F2)
 │   ├── core/                Signal, enum, ID ordini, tempo, decimali            (F1)
-│   ├── db/                  modelli SQLAlchemy, tipi, sessioni                  (F1, F2)
+│   ├── db/                  modelli SQLAlchemy, tipi, sessioni (F1, F2),
+│   │                        migrazioni Alembic, copia da SQLite (transfer.py)   (F5)
 │   ├── config/              caricamento di YAML ed env, validazione             (F2)
 │   ├── ingestion/           salvataggio dei segnali, TradingView, provider      (F2)
 │   ├── validation/          Signal Validator                                    (F2)
@@ -725,7 +760,7 @@ signalsbot/
 │   │                        pipeline dei segnali, operazioni (modalità, capitale) (F2),
 │   │                        calcolo delle strategie dal vivo (strategies.py)    (F4)
 │   ├── observability/       log strutturati e redazione, audit, notifiche, heartbeat (F2)
-│   ├── security/            segreti cifrati, ksb unlock                         (F5)
+│   ├── security/            file cifrato dei segreti, ksb secrets e ksb unlock  (F5)
 │   ├── telegram_bot/        bot di controllo: comandi, conferme, notifiche (F3),
 │   │                        /backtest in un processo figlio (backtests.py)      (F4)
 │   ├── strategies/          indicatori e le cinque strategie                    (F4)
@@ -733,7 +768,7 @@ signalsbot/
 │                            walk-forward, report e grafici                      (F4)
 ├── tests/                   un test per modulo; support/ con exchange simulato,
 │                            Binance finto (HTTP) e orologio controllabile
-└── docker/                  Dockerfile, compose, reverse proxy                  (F5)
+└── docker/                  Dockerfile, dipendenze con hash, cartelle in RAM    (F5)
 ```
 
 ## 10. Fuori dalla v1, di proposito
@@ -744,8 +779,8 @@ signalsbot/
 - Più exchange contemporaneamente: l'interfaccia c'è, gli altri adapter si aggiungono quando
   servono. Un adapter mai collaudato contro l'API reale è un rischio, non una funzionalità.
 - Redis o code di messaggi.
-- Migrazioni Alembic: arrivano con il primo deploy (Fase 5). Fino ad allora lo schema può cambiare
-  liberamente.
+- Reverse proxy HTTPS per i webhook: l'API resta spenta; il proxy si prepara quando servirà una
+  sorgente esterna.
 
 ## 11. Proposte
 
@@ -769,12 +804,14 @@ Non erano nella specifica iniziale. Approvate il 3 dicembre 2026, tranne la 6:
   che gli assegni. Però non fare operazioni manuali sulle coin del paniere: il bot se ne
   accorgerebbe (I3) e congelerebbe il simbolo. Se spendi a mano gli USDC del bot, i suoi ordini
   verranno rifiutati per saldo insufficiente.
-- **Commissioni senza BNB.** Lascia spenta su Binance l'opzione che paga le commissioni in BNB. Se
-  fosse accesa, il bot le contabilizzerebbe comunque in modo corretto.
+- **Commissioni senza BNB.** Lascia spenta su Binance l'opzione che paga le commissioni in BNB. Il
+  bot saprebbe contabilizzarle, ma BNB è nel paniere: le commissioni consumerebbero il BNB del
+  conto, il saldo potrebbe scendere sotto la posizione del bot (I3) e il simbolo verrebbe
+  congelato.
 
 ## 13. Differenze rispetto alla versione 0.1
 
-Scelte fatte durante le Fasi 2, 3 e 4, già riportate nelle sezioni indicate:
+Scelte fatte durante le Fasi dalla 2 alla 5, già riportate nelle sezioni indicate:
 
 | | Versione 0.1 | Ora | Dove |
 |---|---|---|---|
@@ -796,9 +833,9 @@ Scelte fatte durante le Fasi 2, 3 e 4, già riportate nelle sezioni indicate:
 | 16 | Risposte dell'API: 200 e "nessun dettaglio" | in più 422 con i soli nomi dei campi, 503 se il database non risponde | §5.1 |
 | 17 | Guardian: heartbeat di engine e telegram | entrambi dalla Fase 3; il bot che tace dà un allarme, non blocca il trading | §5.7 |
 | 18 | Allarmi del guardian anche diretti | diretti, e registrati nella coda come già inviati | §5.7 |
-| 19 | Modalità da Telegram | /mode paper\|testnet eseguito dall'engine; da terminale `ksb mode`, a engine fermo; live rifiutato fino alla Fase 5 | §5.8, §6 |
+| 19 | Modalità da Telegram | /mode paper\|testnet\|live eseguito dall'engine; da terminale `ksb mode`, a engine fermo; per live, controlli e due conferme | §5.8, §6 |
 | 20 | Capitale paper non definito | `paper.initial_balance` registrato al primo avvio | §6 |
-| 21 | Cartelle previste | in più `runtime/` e `cli.py`; `security/` rinviata alla Fase 5 | §9 |
+| 21 | Cartelle previste | in più `runtime/` e `cli.py`; `security/` dalla Fase 5 | §9 |
 | 22 | Comandi tutti eseguiti dall'engine | il bot fa da solo ciò che non tocca l'exchange: pausa, limiti, strategie | §5.8 |
 | 23 | Conferma per /closeall, /mode live, limiti | anche per /close, /resume e l'accensione di una strategia; due per il blocco per drawdown | §5.8 |
 | 24 | /resume: non descritto | toglie solo i blocchi visti e confermati; i limiti superati ripartono dall'equity del momento | §5.3, §5.8 |
@@ -812,6 +849,9 @@ Scelte fatte durante le Fasi 2, 3 e 4, già riportate nelle sezioni indicate:
 | 32 | Backtest con vectorbt o backtrader, indicatori con pandas-ta o TA-Lib (stack della specifica) | backtester e indicatori propri, su pandas e numpy | §5.5 |
 | 33 | Duplicati per contenuto: per tutti i segnali | non per i `close` interni, ritentati alla barra dopo se una chiusura non riesce | §5.2 |
 | 34 | Blocco per drawdown solo a −15% | anche senza posizioni a meno di mezzo trade dal limite, con lo stesso sblocco manuale | §5.3 |
+| 35 | PostgreSQL in un container, nella rete interna di Docker | PostgreSQL sul VPS fuori da Docker, solo su 127.0.0.1; i container usano la rete dell'host | §3, §7 |
+| 36 | Controlli pre-live: niente prelievi, restrizione per IP | solo lettura e trading spot, ogni altro permesso rifiutato; anche a ogni avvio in live | §6, §7 |
+| 37 | Segreti sbloccati per tutti i processi | ogni processo riceve solo i segreti che usa | §7 |
 
 Aggiunte non previste nella versione 0.1, fatte perché servono a far girare e collaudare la Fase 2
 senza Telegram:
@@ -825,14 +865,21 @@ senza Telegram:
 In Fase 4, per la ricerca sulle strategie: `ksb data download`, `ksb backtest` e `ksb walkforward`
 (README, "Ricerca e backtest").
 
+In Fase 5, perché il paper partito su SQLite non perda lo storico: `ksb db copy`, che copia tutto
+in un database PostgreSQL vuoto e rilegge ogni riga prima di salvare.
+
 Limiti noti, da rivedere nelle fasi indicate:
 
 - Il simulatore non riproduce il filtro `PERCENT_PRICE_BY_SIDE` di Binance. I prezzi usati dal bot
   stanno molto dentro i suoi margini; se Binance rifiutasse uno stop per quel filtro, la posizione
   verrebbe chiusa a mercato.
-- Permessi della chiave (niente prelievi) e restrizione per IP non sono ancora verificati dal bot:
-  arrivano con i controlli pre-live (Fase 5), insieme al live.
-- L'API si fida degli header del proxy solo da 127.0.0.1: con il reverse proxy in Docker (Fase 5)
-  andrà indicato il suo indirizzo, altrimenti l'allowlist di TradingView rifiuterebbe tutto.
+- L'API si fida degli header del proxy solo da 127.0.0.1: va bene per un reverse proxy sul VPS
+  (i container usano la rete dell'host); un proxy altrove andrebbe indicato, altrimenti
+  l'allowlist di TradingView rifiuterebbe tutto.
+- I permessi della chiave si controllano al passaggio a live e a ogni avvio, non mentre l'engine
+  gira: una modifica fatta su Binance a bot acceso si vede al riavvio successivo.
+- Dopo un riavvio del VPS il bot resta fermo, e non può avvisare, finché non lo sblocchi (§11,
+  proposta 6).
+- I backup restano sul VPS finché non li copi altrove (una volta al mese, guida passo passo).
 - Sul testnet di Binance alcune coppie in USDC possono mancare: in quel caso si collauda con un file
   di configurazione in USDT.

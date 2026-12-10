@@ -165,8 +165,8 @@ ssh root@IP_DEL_VPS
    Ti chiede una passphrase nuova, due volte. Almeno 12 caratteri; meglio una frase di 4-5 parole a
    caso. **Salvala nel tuo password manager**: serve a ogni riavvio del VPS e, se la perdi, i
    segreti non si recuperano (si possono solo rifare: un token nuovo da BotFather, chiavi nuove su
-   Binance, una password nuova per il database). Il comando deve finire elencando i segreti
-   importati, tra cui `KSB_DATABASE_URL` e `KSB_TELEGRAM_BOT_TOKEN`.
+   Binance, una password nuova per il database). Il comando deve elencare i segreti importati,
+   tra cui `KSB_DATABASE_URL` e `KSB_TELEGRAM_BOT_TOKEN`.
 
    Cancella la copia in chiaro (l'originale, `.env`, resta fino al punto 16):
 
@@ -534,16 +534,24 @@ docker compose run --rm ksb db upgrade
 docker compose up -d
 ```
 
+Poi cancella l'immagine vecchia, che altrimenti resta sul disco (circa 1 GB a ogni aggiornamento):
+
+```bash
+docker image prune -f
+```
+
 `db upgrade` dice `Database già aggiornato` quando la versione nuova non cambia il database. Se una
 versione richiede altro (per esempio una voce nuova nelle impostazioni), te lo scrivo io.
 
 Una volta al mese, anche senza versioni nuove, aggiorna il sistema e l'immagine con le correzioni
-di sicurezza: `apt update`, poi `apt upgrade -y`, poi i comandi qui sopra da `build --pull`.
+di sicurezza: `apt update`, poi `apt upgrade -y`, poi i comandi qui sopra da `build --pull`. Se al
+login compare `*** System restart required ***`, riavvia il VPS con `reboot` quando ti è comodo,
+poi sblocca (passo 2).
 
 ## 9. Verso il conto reale
 
 Il live non prima di metà febbraio 2027. **Non creare ancora la chiave API del conto reale**: serve
-solo al punto 4, e una chiave che non esiste non può essere rubata.
+solo al punto 5, e una chiave che non esiste non può essere rubata.
 
 1. **Almeno due mesi di paper** senza anomalie non spiegate, con i confronti mensili a posto.
 
@@ -566,10 +574,15 @@ solo al punto 4, e una chiave che non esiste non può essere rubata.
    Alla fine deve dire che tutti i controlli sono superati. Se no, mandami tutto l'output.
 
 3. **Su Binance, il pagamento delle commissioni in BNB spento** (nel pannello del conto, la voce
-   che usa BNB per pagare le commissioni con lo sconto). Il bot conta le commissioni nella moneta
-   del trade: con BNB i conti non tornerebbero.
+   che usa BNB per pagare le commissioni con lo sconto). BNB è nel paniere: le commissioni pagate in
+   BNB consumerebbero il BNB delle posizioni del bot, e la riconciliazione bloccherebbe il simbolo.
 
-4. **La chiave API del conto reale.** Su Binance, in Gestione API, crea una chiave (tipo generato
+4. **Il VPS protetto**: accesso SSH solo con chiave e firewall, con la
+   [guida d'installazione](INSTALL.md), passo 2 («Proteggi il VPS»). La chiave API funzionerà solo
+   dall'IP del VPS: il VPS va chiuso bene. La parte sulla chiave SSH, se sbagliata, può lasciarti
+   fuori: segui i punti nell'ordine e tieni aperta la sessione finché non hai provato.
+
+5. **La chiave API del conto reale.** Su Binance, in Gestione API, crea una chiave (tipo generato
    dal sistema). Poi, in «Modifica restrizioni»:
    - **abilitati solo** la lettura e il trading spot; tutto il resto spento, **prelievi
      compresi**;
@@ -595,31 +608,31 @@ solo al punto 4, e una chiave che non esiste non può essere rubata.
    Il bot controlla i permessi della chiave prima di passare a live e a ogni avvio in live: se la
    chiave può prelevare, o non è limitata a un IP, il live viene rifiutato con il motivo.
 
-5. **`trend` spenta**, salvo una decisione diversa presa con i dati del paper: `/strategies`.
+6. **`trend` spenta**, salvo una decisione diversa presa con i dati del paper: `/strategies`.
 
-6. **Rischio ridotto nelle prime settimane** (lo consiglio): `/risk risk_per_trade_pct 0.5`.
+7. **Rischio ridotto nelle prime settimane** (lo consiglio): `/risk risk_per_trade_pct 0.5`.
 
-7. **Niente di aperto in paper.** Il cambio di modalità è rifiutato se ci sono posizioni o ordini
+8. **Niente di aperto in paper.** Il cambio di modalità è rifiutato se ci sono posizioni o ordini
    aperti: chiudili con `/closeall` e aspetta gli esiti.
 
-8. **Il passaggio a live**: `/mode live` su Telegram, con due conferme. Prima di cambiare, l'engine
+9. **Il passaggio a live**: `/mode live` su Telegram, con due conferme. Prima di cambiare, l'engine
    controlla permessi della chiave, simboli e saldo del conto: se qualcosa non va rifiuta e ti
    scrive il motivo, e il bot resta in paper. Se tutto è a posto, ti scrive anche il capitale
    assegnato al bot in live: zero.
 
-9. **Il capitale**: quanto il bot può usare, mai oltre il saldo libero in USDC del conto. Comincia
-   piccolo. Il comando mostra il saldo e chiede conferma:
+10. **Il capitale**: quanto il bot può usare, mai oltre il saldo libero in USDC del conto. Comincia
+    piccolo. Il comando mostra il saldo e chiede conferma:
 
-   ```bash
-   docker compose run --rm ksb capital deposit IMPORTO
-   ```
+    ```bash
+    docker compose run --rm ksb capital deposit IMPORTO
+    ```
 
-10. **Sui primi trade reali**: controlla che la quantità in `/positions` sia quella che vedi su
+11. **Sui primi trade reali**: controlla che la quantità in `/positions` sia quella che vedi su
     Binance. Binance trattiene la commissione d'acquisto nella moneta comprata (compri 0,01 BTC,
     ne ricevi 0,00999): il bot ne tiene conto, ma va verificato con i trade veri. Se c'è
     differenza, `/pause` e scrivimi.
 
-11. **Le prime due settimane**: `/status` e il report giornaliero ogni giorno.
+12. **Le prime due settimane**: `/status` e il report giornaliero ogni giorno.
 
 Tempi, con l'incertezza che hanno: `rotation` può restare senza trade per mesi se BTC resta sotto
 la media a 200 giorni. Anche dal vivo, finché il mercato è così, non comprerebbe nulla.

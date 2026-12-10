@@ -267,8 +267,8 @@ docker compose run --rm ksb secrets import secrets/db.env
 
 Chiede una passphrase nuova, due volte. Almeno 12 caratteri; meglio una frase di 4-5 parole a caso.
 **Salvala nel tuo password manager**: serve a ogni riavvio del VPS e, se la perdi, i segreti non si
-recuperano (si possono solo rifare). Deve finire con `Importati in secrets/ksb.secrets:
-KSB_DATABASE_URL`.
+recuperano (si possono solo rifare). Deve stampare `Importati in secrets/ksb.secrets:
+KSB_DATABASE_URL.`
 
 ```bash
 shred -u secrets/db.env

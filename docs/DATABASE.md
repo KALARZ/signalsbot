@@ -127,9 +127,12 @@ Le altre tabelle (`system_state`, `equity_snapshots`, `capital_events`, `notific
   decimali sono testo e il confronto numerico non funzionerebbe.
 - **Candele e dati storici** non stanno nel database ma in file Parquet, molto più efficienti per le
   serie storiche.
-- **Migrazioni**: Alembic dal primo deploy (Fase 5). Fino ad allora lo schema può cambiare
-  liberamente.
-- **`events` append-only**: in produzione l'utente dell'applicazione non avrà i permessi di `UPDATE`
-  e `DELETE` su quella tabella (Fase 5).
+- **Migrazioni**: Alembic, dalla Fase 5 (`src/ksb/db/migrations/`). La revisione 0001 è lo schema
+  delle Fasi 1-4: un database creato prima, se corrisponde ai modelli, viene adottato così com'è.
+  Ogni cambio di schema è una migrazione nuova, e i processi non partono su un database di una
+  revisione diversa da quella del codice (`ksb db upgrade`).
+- **`events` append-only**: il codice aggiunge righe e non ne modifica né cancella. Il database non
+  lo impone ancora: l'utente del bot è proprietario delle tabelle, e togliergli `UPDATE` e `DELETE`
+  (o un trigger che li rifiuti) è rimasto fuori dalla Fase 5. È tra le proposte aperte.
 - **Nomi dei vincoli** generati da una convenzione fissa (`uq_`, `ck_`, `fk_`, `ix_`), così le
   migrazioni future sono prevedibili.

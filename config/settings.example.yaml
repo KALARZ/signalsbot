@@ -1,8 +1,8 @@
 # Impostazioni di Kalarz Signals BOT.
 #
 # Copia questo file in config/settings.yaml (escluso da git) e adattalo.
-# Qui non vanno segreti: chiavi, token e URL del database arrivano solo da variabili
-# d'ambiente (vedi .env.example).
+# Qui non vanno segreti: chiavi, token e URL del database stanno nel file cifrato
+# ('ksb secrets', README «Segreti») o, in sviluppo, in variabili d'ambiente (.env.example).
 # Una chiave sconosciuta è un errore, non viene ignorata. Decimali con il punto.
 # Le chiavi omesse prendono i valori predefiniti di src/ksb/config/settings.py.
 

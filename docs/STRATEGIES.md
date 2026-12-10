@@ -576,7 +576,7 @@ Due conseguenze pratiche:
 8. **Dal vivo non sarà identico al backtest.**
    - Ordini IOC eseguiti in parte, un minuto di ritardo, il bot fermo per manutenzione.
    - Le commissioni pagate nella moneta comprata: da verificare sui primi trade reali, è
-     nella checklist della Fase 5.
+     nella lista dei controlli prima del live (README, «Prima del live»).
    - In paper trading confronta ogni mese i trade del bot con `ksb backtest` sullo stesso
      periodo. Se divergono, fermati e cerchiamo il motivo.
 
