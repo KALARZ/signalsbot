@@ -1,0 +1,8 @@
+# Only docker/, src/, scripts/ and the example settings go into the image.
+**
+!docker/requirements.lock
+!src/ksb/**
+!scripts/testnet_smoke.py
+!config/settings.example.yaml
+**/__pycache__
+**/*.pyc

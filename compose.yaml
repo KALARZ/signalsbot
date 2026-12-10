@@ -1,0 +1,78 @@
+# Kalarz Signals BOT on one server: the processes in containers, PostgreSQL on the host.
+#
+#   docker compose build --pull            build the image (base image updates included)
+#   docker compose run --rm ksb COMMAND    operator commands: secrets, unlock, db, mode, ...
+#   docker compose up -d                   engine, guardian, telegram (they wait for the unlock)
+#   docker compose --profile webhook up -d the webhook API too (api.enabled: true first)
+#
+# Every container: user 10001, read-only filesystem, no capabilities, the host's network
+# (PostgreSQL and the API listen on 127.0.0.1 only). Each process sees only its own
+# unlocked secrets: /run/ksb/<process> on the host, in RAM (docker/ksb-tmpfiles.conf).
+# Install, updates and restarts: docs/INSTALL.md.
+
+x-ksb: &ksb
+  image: ksb:local
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  init: true
+  restart: unless-stopped
+  network_mode: host
+  read_only: true
+  tmpfs:
+    - /tmp
+  user: "10001:10001"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 60s  # the current step ends before the process stops
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+
+services:
+  engine:
+    <<: *ksb
+    command: ["engine"]
+    volumes:
+      - ./config/settings.yaml:/app/config/settings.yaml:ro
+      - ./data:/app/data  # the paper account's state
+      - /run/ksb/engine:/run/ksb/engine:ro
+
+  guardian:
+    <<: *ksb
+    command: ["guardian"]
+    volumes:
+      - ./config/settings.yaml:/app/config/settings.yaml:ro
+      - /run/ksb/guardian:/run/ksb/guardian:ro
+
+  telegram:
+    <<: *ksb
+    command: ["telegram"]
+    volumes:
+      - ./config/settings.yaml:/app/config/settings.yaml:ro
+      - ./data:/app/data  # /backtest updates the historical candles
+      - /run/ksb/telegram:/run/ksb/telegram:ro
+
+  api:
+    <<: *ksb
+    profiles: ["webhook"]
+    command: ["api"]
+    volumes:
+      - ./config/settings.yaml:/app/config/settings.yaml:ro
+      - /run/ksb/api:/run/ksb/api:ro
+
+  # The operator's commands: docker compose run --rm ksb status
+  ksb:
+    <<: *ksb
+    profiles: ["tools"]
+    restart: "no"
+    volumes:
+      - ./config/settings.yaml:/app/config/settings.yaml:ro
+      - ./secrets:/app/secrets  # the encrypted secrets file
+      - ./data:/app/data
+      - ./reports:/app/reports
+      - /run/ksb:/run/ksb  # ksb unlock writes here, one folder per process
