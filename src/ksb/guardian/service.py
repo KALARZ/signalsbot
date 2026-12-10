@@ -173,11 +173,23 @@ class Guardian:
                     log.exception("guardian_tick_failed")  # try again at the next pass
                 self._stopping.wait(self.cfg.interval_seconds)
         finally:
-            if self.lock.held():
-                self.lock.release()
+            self._shutdown()
 
     def stop(self) -> None:
         self._stopping.set()
+
+    def _shutdown(self) -> None:
+        """The last heartbeat says stopped, then the lock goes. Without the lock nothing is
+        written: another guardian may hold it now, and the heartbeat is its own."""
+        if not self.lock.held():
+            return
+        try:
+            with self.db.transaction() as s:
+                beat(s, ACTOR, status="stopped", started_at=self.started_at, now=self.clock.now())
+        except Exception:
+            log.warning("final_heartbeat_failed")
+        self.lock.release()
+        log.info("guardian_stopped")
 
     def tick(self) -> None:
         if not self.lock.held():

@@ -29,7 +29,7 @@ from ksb.core.enums import (
     Priority,
 )
 from ksb.core.ids import client_order_id
-from ksb.db.models import EquitySnapshot, Notification, Position
+from ksb.db.models import EquitySnapshot, Heartbeat, Notification, Position
 from ksb.db.session import system_state
 from ksb.execution.adapters.base import (
     ExchangeUnavailable,
@@ -468,6 +468,73 @@ def test_a_changed_mode_or_a_lost_lock_stops_the_guardian(world: World) -> None:
     guardian.lock.release()
     with pytest.raises(LockLost):
         guardian.tick()
+
+
+def _guardian_status(world: World) -> tuple[str, dict[str, Any]]:
+    with world.db.transaction() as s:
+        row = s.get(Heartbeat, "guardian")
+        assert row is not None
+        return row.status, row.details
+
+
+def test_a_guardian_that_stops_says_so_and_releases_its_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardian = _guardian(world)
+    tick = guardian.tick
+
+    def last_pass() -> None:
+        tick()
+        assert _guardian_status(world)[0] == "running"
+        guardian.stop()
+
+    monkeypatch.setattr(guardian, "tick", last_pass)
+    guardian.run()
+
+    assert _guardian_status(world)[0] == "stopped"
+    assert not guardian.lock.held()
+
+
+def test_a_guardian_that_lost_its_lock_leaves_the_heartbeat_to_the_new_one(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = world.clock.now()
+    with world.db.transaction() as s:  # written by the guardian that holds the lock now
+        beat(s, "guardian", status="running", started_at=now, now=now, details={"new": True})
+    guardian = _guardian(world)
+    tick = guardian.tick
+
+    def lost() -> None:
+        guardian.lock.release()  # the database restarted, and the lock went with it
+        tick()
+
+    monkeypatch.setattr(guardian, "tick", lost)
+    with pytest.raises(LockLost):
+        guardian.run()
+
+    assert _guardian_status(world) == ("running", {"new": True})
+
+
+def test_a_guardian_stops_even_if_its_last_heartbeat_cannot_be_written(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardian = _guardian(world)
+    tick = guardian.tick
+
+    @contextmanager
+    def down() -> Iterator[Session]:
+        raise OperationalError("SELECT 1", None, Exception("connection refused"))
+        yield  # pragma: no cover
+
+    def last_pass() -> None:
+        tick()
+        monkeypatch.setattr(world.db, "transaction", down)
+        guardian.stop()
+
+    monkeypatch.setattr(guardian, "tick", last_pass)
+    guardian.run()
+
+    assert not guardian.lock.held()
 
 
 # ---------------------------------------------------------------------- direct Telegram
