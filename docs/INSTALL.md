@@ -34,7 +34,9 @@ apt upgrade -y
 ```
 
 Se durante l'aggiornamento compare una finestra (per esempio «Pending kernel upgrade», o l'elenco
-dei servizi da riavviare), premi Invio: va bene la scelta proposta.
+dei servizi da riavviare) o una domanda su un file di configurazione che finisce con
+`[default=N] ?`, premi Invio: va bene la scelta proposta. Alla domanda, Invio tiene il file com'è
+adesso, con le modifiche del provider.
 
 ```bash
 apt install -y docker.io docker-compose-v2 docker-buildx postgresql git ufw cron
@@ -96,23 +98,53 @@ web del provider del VPS permette di entrare lo stesso.
    sshd -t
    ```
 
+   Controlla che valgano queste righe e non quelle del provider. Deve stampare
+   `permitrootlogin without-password` (è un altro nome di `prohibit-password`),
+   `passwordauthentication no` e `kbdinteractiveauthentication no`:
+
+   ```bash
+   sshd -T | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication) '
+   ```
+
+   Se una delle tre righe è diversa, fermati e scrivimi. Altrimenti applica:
+
    ```bash
    systemctl reload ssh
    ```
 
-5. **Sul PC**, da un'altra finestra nuova, riprova `ssh root@IP_DEL_VPS`: deve entrare. Se non
-   entra, nella sessione ancora aperta annulla il punto 4 e scrivimi:
+5. **Sul PC**, da un'altra finestra nuova, riprova a collegarti. Deve entrare come al punto 3:
 
-   ```bash
-   rm /etc/ssh/sshd_config.d/00-ksb.conf
+   ```powershell
+   ssh root@IP_DEL_VPS
    ```
 
-   ```bash
-   systemctl reload ssh
+   **Solo se non entra**: nella sessione ancora aperta sul VPS annulla il punto 4 con
+   `rm /etc/ssh/sshd_config.d/00-ksb.conf`, poi `systemctl reload ssh`, e scrivimi.
+
+6. **Sul PC**, controlla che il VPS non accetti più la password. Deve rispondere
+   `Permission denied (publickey).`; se tra le parentesi compare anche `password`, scrivimi:
+
+   ```powershell
+   ssh -o PubkeyAuthentication=no -o BatchMode=yes root@IP_DEL_VPS
    ```
+
+7. **Sul VPS**, cambia la password di root. Da qui in poi serve solo per la console web del
+   provider, l'ingresso d'emergenza se perdi la chiave; quella di prima è passata per il pannello
+   e per i file d'installazione del provider. Chiede la password nuova due volte e non la mostra
+   mentre scrivi. Salvala nel password manager:
+
+   ```bash
+   passwd
+   ```
+
+   Poi prova una volta la console web del provider: entra come `root` con la password nuova ed
+   esci con `exit`. Se al login compare un avviso di cloud-init che parla della password (una
+   CVE), questo punto lo risolve: puoi cancellare il file che l'avviso indica. Non lanciare
+   `cloud-init query ds`: mostrerebbe a schermo i dati del provider, password compresa.
 
 Il file della chiave sul PC (`id_ed25519`, nella cartella `.ssh` del tuo utente) adesso è l'unico
-modo di entrare: se cambi PC, copialo prima.
+modo di entrare con SSH. Tienine una copia fuori dal PC (una chiavetta USB o il password manager) e
+conserva la passphrase: senza, la chiave non serve.
 
 ### Firewall
 
@@ -125,12 +157,15 @@ ascolta solo sul VPS stesso. Basta lasciare aperto SSH.
 ufw allow OpenSSH
 ```
 
+Su alcuni provider il firewall è già attivo con SSH aperto: allora risponde
+`Skipping adding existing rule`, e va bene così.
+
 ```bash
 ufw enable
 ```
 
-Alla domanda `Proceed with operation (y|n)?` rispondi `y`. Controlla: deve comparire `OpenSSH`
-con `ALLOW`.
+Alla domanda `Proceed with operation (y|n)?` rispondi `y`. Controlla: deve comparire
+`Status: active`, e `OpenSSH` con `ALLOW` (due righe, la seconda con `(v6)`).
 
 ```bash
 ufw status
@@ -150,6 +185,15 @@ required ***`), riavvia tu, poi sblocca (vedi [Dopo un riavvio](#dopo-un-riavvio
 
 Quando un aggiornamento riavvia PostgreSQL, i processi del bot perdono il database per un momento:
 nelle loro righe compare `lock_lost`, poi aspettano 30 secondi e ripartono da soli.
+
+Su alcuni provider un file di configurazione di cloud-init è modificato. Gli aggiornamenti
+automatici saltano i pacchetti che chiederebbero che cosa fare di un file così, e al login compare
+`1 updates could not be installed automatically`. Lo installa l'aggiornamento di ogni mese
+([guida passo passo](GUIDA.md), passo 8): alla domanda che finisce con `[default=N] ?` premi
+Invio.
+
+Se al login compare `New release '…' available`, non lanciare `do-release-upgrade`: la nuova
+versione di Ubuntu cambia anche PostgreSQL, e il passaggio va preparato.
 
 L'orologio deve essere sincronizzato: Binance rifiuta gli ordini con l'ora sbagliata. Deve
 comparire `System clock synchronized: yes` e `NTP service: active`:
@@ -405,7 +449,8 @@ docker compose run --rm ksb db upgrade
 docker compose up -d
 ```
 
-Poi cancella l'immagine vecchia, che altrimenti resta sul disco (circa 1 GB a ogni aggiornamento):
+Poi cancella le immagini vecchie, se ne sono rimaste. Spesso non ce ne sono:
+`Total reclaimed space: 0B` è normale.
 
 ```bash
 docker image prune -f

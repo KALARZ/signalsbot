@@ -18,7 +18,8 @@ comandi `docker compose` funzionano solo dentro la cartella del bot: appena coll
 - Le fasi 1–5 sono completate. Il bot riceve segnali dalle sue strategie (o da TradingView), li
   controlla, calcola il rischio, apre le posizioni e le protegge con gli stop. Si ferma da solo se
   perde troppo, e si comanda da Telegram.
-- Dal 10 dicembre 2026 il bot è installato come prevede la Fase 5 (passo 1, fatto):
+- Dal 10 dicembre 2026 il bot è installato come prevede la Fase 5 (passo 1, fatto) e aggiornato la
+  sera stessa (passo 8, «Una volta sola»):
   - i processi girano in Docker: partono da soli e ripartono se cadono, senza tmux;
   - i segreti (token di Telegram, chiavi di Binance, password del database) stanno in un file
     cifrato. Dopo ogni riavvio del VPS il bot resta fermo finché non lo sblocchi con la tua
@@ -31,7 +32,10 @@ comandi `docker compose` funzionano solo dentro la cartella del bot: appena coll
     niente;
   - `rotation`: non compra finché BTC resta sotto la sua media a 200 giorni;
   - `trend`: accesa la sera del 10 dicembre per collaudare il percorso completo (passo 4).
-- Prossimo passo: l'aggiornamento del 10 dicembre (passo 8, «Una volta sola»).
+- Dal 10 dicembre 2026 il VPS è protetto: SSH entra solo con la tua chiave, il firewall lascia
+  passare solo SSH, e la password di root serve solo per la console web del provider.
+- Prossimo passo: il paper. Ogni settimana i controlli del passo 7; il 31 dicembre il primo
+  confronto tra paper e backtest. Il live non prima di metà febbraio 2027 (passo 9).
 
 ## 1. Passa a Docker (fatto il 10 dicembre 2026)
 
@@ -555,7 +559,8 @@ docker compose run --rm ksb db upgrade
 docker compose up -d
 ```
 
-Poi cancella l'immagine vecchia, che altrimenti resta sul disco (circa 1 GB a ogni aggiornamento):
+Poi cancella le immagini vecchie, se ne sono rimaste. Spesso non ce ne sono:
+`Total reclaimed space: 0B` è normale.
 
 ```bash
 docker image prune -f
@@ -570,11 +575,20 @@ login compare `*** System restart required ***`, riavvia il VPS con `reboot` qua
 poi sblocca (passo 2).
 
 Durante `apt upgrade` può comparire una finestra (per esempio «Pending kernel upgrade», o l'elenco
-dei servizi da riavviare): premi Invio, va bene la scelta proposta. Se l'aggiornamento riavvia
-PostgreSQL, nelle righe dell'engine compare `lock_lost`: il bot si ferma 30 secondi e riparte da
-solo.
+dei servizi da riavviare) o una domanda su un file di configurazione che finisce con
+`[default=N] ?`: premi Invio, va bene la scelta proposta. Se l'aggiornamento riavvia PostgreSQL,
+nelle righe dell'engine compare `lock_lost`: il bot si ferma 30 secondi e riparte da solo.
 
-### Una volta sola: l'aggiornamento del 10 dicembre 2026
+Due righe del login, spiegate:
+
+- `1 updates could not be installed automatically`: sul tuo VPS è cloud-init. Il provider ne ha
+  modificato un file di configurazione, e gli aggiornamenti automatici saltano i pacchetti che
+  farebbero quella domanda. Lo installa l'aggiornamento di ogni mese: alla domanda premi Invio,
+  che tiene la versione del provider.
+- `New release '…' available`: **non** lanciare `do-release-upgrade`. La nuova versione di Ubuntu
+  cambia anche PostgreSQL: il passaggio lo prepariamo insieme.
+
+### Una volta sola: l'aggiornamento del 10 dicembre 2026 (fatto)
 
 Corregge tre cose viste nel passaggio a Docker:
 
@@ -639,7 +653,7 @@ Corregge tre cose viste nel passaggio a Docker:
    docker compose up -d
    ```
 
-5. Cancella l'immagine vecchia:
+5. Cancella le immagini vecchie (`Total reclaimed space: 0B` è normale):
 
    ```bash
    docker image prune -f
@@ -677,10 +691,16 @@ solo al punto 5, e una chiave che non esiste non può essere rubata.
    che usa BNB per pagare le commissioni con lo sconto). BNB è nel paniere: le commissioni pagate in
    BNB consumerebbero il BNB delle posizioni del bot, e la riconciliazione bloccherebbe il simbolo.
 
-4. **Il VPS protetto**: accesso SSH solo con chiave e firewall, con la
-   [guida d'installazione](INSTALL.md), passo 2 («Proteggi il VPS»). La chiave API funzionerà solo
-   dall'IP del VPS: il VPS va chiuso bene. La parte sulla chiave SSH, se sbagliata, può lasciarti
-   fuori: segui i punti nell'ordine e tieni aperta la sessione finché non hai provato.
+4. **Il VPS pronto.**
+   - **Protetto** (fatto il 10 dicembre 2026): SSH solo con chiave, firewall, password di root
+     cambiata. La chiave API funzionerà solo dall'IP del VPS: il VPS va chiuso bene. Su un VPS
+     nuovo si rifà con la [guida d'installazione](INSTALL.md), passo 2 («Proteggi il VPS»).
+   - **Almeno 2 GB di RAM**, come chiede la guida d'installazione. Oggi il VPS ha circa 1 GB e,
+     con il bot acceso, ne restano liberi circa 200 MB. Un picco di memoria (un aggiornamento, un
+     `/backtest`) fa lavorare il disco al posto della RAM e rallenta tutto; nel caso peggiore il
+     sistema chiude un processo. Aumentala dal pannello del provider prima del punto 5: se
+     servisse un VPS nuovo cambierebbe l'IP, e la chiave API va limitata all'IP definitivo. Il
+     cambio di solito riavvia il VPS: poi sblocca (passo 2).
 
 5. **La chiave API del conto reale.** Su Binance, in Gestione API, crea una chiave (tipo generato
    dal sistema). Poi, in «Modifica restrizioni»:

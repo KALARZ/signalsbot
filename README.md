@@ -454,8 +454,8 @@ capitale con `ksb capital deposit IMPORTO`, mai oltre il saldo libero in USDC de
   simbolo);
 - sul conto spot solo i soldi destinati al bot: il resto nel portafoglio Funding, che la chiave non
   può toccare (non ha il permesso di trasferire);
-- il VPS protetto: accesso SSH solo con chiave e firewall ([docs/INSTALL.md](docs/INSTALL.md),
-  passo 2);
+- il VPS protetto, con accesso SSH solo con chiave e firewall ([docs/INSTALL.md](docs/INSTALL.md),
+  passo 2), e con almeno 2 GB di RAM;
 - un capitale iniziale piccolo e, nelle prime settimane, il rischio per trade ridotto
   (`/risk risk_per_trade_pct 0.5`);
 - `trend` spenta, salvo una decisione diversa presa con i dati del paper;
