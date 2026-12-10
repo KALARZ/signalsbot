@@ -261,12 +261,74 @@ def test_the_mode_stays_while_something_is_open(world: World) -> None:
     assert world.commands.switched_to is None
 
 
-def test_live_is_refused(world: World) -> None:
-    command_id = _queue(world, CommandName.MODE, {"target": "live"})
+def _live_command(world: World, *, requires: bool, confirmed: bool, twice: bool) -> int:
+    args: dict[str, Any] = {"target": "live"}
+    if twice:
+        args["confirmations"] = 2
+    with world.db.transaction() as s:
+        command = Command(
+            user_id=USER,
+            chat_id=USER,
+            name=CommandName.MODE.value,
+            args=args,
+            status=CommandStatus.QUEUED,
+            requires_confirmation=requires,
+            confirmed_at=world.clock.now() if confirmed else None,
+            expires_at=world.clock.now() + timedelta(seconds=60),
+        )
+        s.add(command)
+        s.flush()
+        return command.id
+
+
+@pytest.mark.parametrize(
+    ("requires", "confirmed", "twice"),
+    [
+        (False, False, False),  # queued without any confirmation
+        (False, False, True),  # claims two confirmations, but was never confirmed
+        (True, True, False),  # confirmed once
+    ],
+)
+def test_live_needs_two_confirmations_recorded_on_the_command(
+    world: World, requires: bool, confirmed: bool, twice: bool
+) -> None:
+    checked: list[Mode] = []
+    world.commands.check_mode = checked.append
+    command_id = _live_command(world, requires=requires, confirmed=confirmed, twice=twice)
 
     world.commands.run()
 
-    assert "Fase 5" in _text(world, command_id)
+    assert "due conferme" in _text(world, command_id)
+    assert checked == [] and world.commands.switched_to is None
+    with world.db.transaction() as s:
+        assert system_state(s).mode is MODE
+
+
+def test_live_confirmed_twice_is_checked_then_switched_to(world: World) -> None:
+    checked: list[Mode] = []
+    world.commands.check_mode = checked.append
+    command_id = _live_command(world, requires=True, confirmed=True, twice=True)
+
+    world.commands.run()
+
+    assert checked == [Mode.LIVE]
+    assert world.commands.switched_to is Mode.LIVE
+    text = _text(world, command_id)
+    assert "paper → live" in text
+    assert "Capitale assegnato al bot in live: 0 USDC" in text
+    assert "ksb capital deposit" in text
+
+
+def test_live_with_an_unsafe_key_is_not_switched_to(world: World) -> None:
+    def unsafe(_mode: Mode) -> None:
+        raise StartupRefused("chiave API di Binance non sicura per il live: prelievi")
+
+    world.commands.check_mode = unsafe
+    command_id = _live_command(world, requires=True, confirmed=True, twice=True)
+
+    world.commands.run()
+
+    assert "prelievi" in _text(world, command_id)
     with world.db.transaction() as s:
         assert system_state(s).mode is MODE
 

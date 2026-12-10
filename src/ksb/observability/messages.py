@@ -306,6 +306,13 @@ def startup_refused(mode: Mode, reason: str) -> str:
     return f"{tag(mode)} · 🛑 Engine non avviato: {reason}."
 
 
+def key_unverified(mode: Mode, error: str) -> str:
+    return (
+        f"{tag(mode)} · ⚠️ Non ho potuto verificare i permessi della chiave API ({error}): "
+        "l'engine parte lo stesso, li ricontrollo al prossimo avvio."
+    )
+
+
 def engine_silent(mode: Mode, seconds: int) -> str:
     return f"{tag(mode)} · ⚠️ L'engine non dà segni di vita da {seconds} secondi."
 

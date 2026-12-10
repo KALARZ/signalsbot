@@ -145,15 +145,153 @@ def test_testnet_without_its_keys_does_not_start(
         )
 
 
-def test_live_is_refused_even_with_the_real_keys(engine: Engine, tmp_path: Path) -> None:
-    db, settings, secrets, clock = _db(engine), _settings(tmp_path), _secrets(**REAL), FakeClock()
+def test_live_uses_the_real_keys_and_checks_their_permissions_at_start(
+    engine: Engine, tmp_path: Path
+) -> None:
+    db, settings, clock = _db(engine), _settings(tmp_path), FakeClock()
+    secrets = _secrets(**REAL, **TESTNET)
 
-    with pytest.raises(StartupRefused, match="pre-live"):
-        factory.build_engine(db=db, settings=settings, secrets=secrets, mode=Mode.LIVE, clock=clock)
-    with pytest.raises(StartupRefused, match="pre-live"):
-        factory.build_guardian(
-            db=db, settings=settings, secrets=secrets, mode=Mode.LIVE, clock=clock, alerts=Phone()
+    service = factory.build_engine(
+        db=db, settings=settings, secrets=secrets, mode=Mode.LIVE, clock=clock
+    )
+    guardian = factory.build_guardian(
+        db=db, settings=settings, secrets=secrets, mode=Mode.LIVE, clock=clock, alerts=Phone()
+    )
+
+    adapter = service.engine.desk.adapter
+    assert isinstance(adapter, MonitoredAdapter)
+    exchange = adapter.inner
+    assert isinstance(exchange, BinanceAdapter) and not exchange.testnet
+    assert (exchange._client.apiKey, exchange._client.secret) == ("REAL-KEY", "REAL-SECRET")
+    assert exchange._client.urls["api"]["private"].startswith("https://api.binance.com/")
+    assert exchange._client.options["recvWindow"] == 4000
+    assert (service.venue, service.paper_capital) == ("binance", None)
+    assert service.key_check is not None
+    assert isinstance(guardian.venue, MonitoredAdapter)
+    assert isinstance(guardian.venue.inner, BinanceAdapter)
+    assert not guardian.venue.inner.testnet
+    assert guardian.venue.inner._client.apiKey == "REAL-KEY"
+
+
+@pytest.mark.parametrize("mode", [Mode.PAPER, Mode.TESTNET])
+def test_only_live_checks_the_key_permissions(engine: Engine, tmp_path: Path, mode: Mode) -> None:
+    service = factory.build_engine(
+        db=_db(engine),
+        settings=_settings(tmp_path),
+        secrets=_secrets(**REAL, **TESTNET),
+        mode=mode,
+        clock=FakeClock(),
+    )
+
+    assert service.key_check is None
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {},
+        TESTNET,  # the testnet's keys are no substitute
+        {"binance_api_key": "REAL-KEY"},
+        {"binance_api_secret": "REAL-SECRET"},
+    ],
+)
+def test_live_without_the_real_keys_does_not_start(
+    engine: Engine, tmp_path: Path, keys: dict[str, str]
+) -> None:
+    db, settings, clock = _db(engine), _settings(tmp_path), FakeClock()
+
+    with pytest.raises(StartupRefused, match="KSB_BINANCE_API_KEY"):
+        factory.build_engine(
+            db=db, settings=settings, secrets=_secrets(**keys), mode=Mode.LIVE, clock=clock
         )
+    with pytest.raises(StartupRefused, match="KSB_BINANCE_API_KEY"):
+        factory.build_guardian(
+            db=db,
+            settings=settings,
+            secrets=_secrets(**keys),
+            mode=Mode.LIVE,
+            clock=clock,
+            alerts=Phone(),
+        )
+
+
+class Account:
+    """The Binance account seen by the pre-live checks."""
+
+    def __init__(self, symbols: list[str], permissions: dict[str, Any]) -> None:
+        self.symbols = symbols
+        self.permissions = permissions
+        self.calls: list[str] = []
+
+    def load_rules(self, symbols: list[str]) -> dict[str, object]:
+        self.calls.append("rules")
+        return {symbol: object() for symbol in symbols if symbol in self.symbols}
+
+    def fetch_balances(self) -> dict[str, object]:
+        self.calls.append("balances")
+        return {}
+
+    def fetch_key_permissions(self) -> dict[str, Any]:
+        self.calls.append("permissions")
+        return self.permissions
+
+
+SAFE_KEY = {
+    "ipRestrict": True,
+    "enableReading": True,
+    "enableSpotAndMarginTrading": True,
+    "enableWithdrawals": False,
+    "enableFutures": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("permissions", "listed", "refusal"),
+    [
+        (SAFE_KEY, True, None),
+        ({**SAFE_KEY, "enableWithdrawals": True}, True, "prelievi"),
+        ({**SAFE_KEY, "ipRestrict": False}, True, "qualsiasi indirizzo IP"),
+        (SAFE_KEY, False, "simboli non quotati"),
+    ],
+)
+def test_the_switch_to_live_checks_symbols_keys_and_their_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    permissions: dict[str, Any],
+    listed: bool,
+    refusal: str | None,
+) -> None:
+    settings = _settings(tmp_path)
+    symbols = list(settings.symbols) if listed else list(settings.symbols)[1:]
+    account = Account(symbols, permissions)
+    asked: list[Mode] = []
+
+    def account_exchange(mode: Mode, *_args: Any) -> Account:
+        asked.append(mode)
+        return account
+
+    monkeypatch.setattr(factory, "account_exchange", account_exchange)
+    check = factory.mode_check(settings, _secrets(**REAL), FakeClock())
+
+    if refusal is None:
+        check(Mode.LIVE)
+        assert account.calls == ["rules", "balances", "permissions"]
+    else:
+        with pytest.raises(StartupRefused, match=refusal):
+            check(Mode.LIVE)
+    assert asked == [Mode.LIVE]
+
+
+def test_the_testnet_has_no_permissions_to_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    account = Account(list(settings.symbols), {})
+    monkeypatch.setattr(factory, "account_exchange", lambda *_args: account)
+
+    factory.mode_check(settings, _secrets(**TESTNET), FakeClock())(Mode.TESTNET)
+
+    assert account.calls == ["rules", "balances"]
 
 
 @pytest.mark.parametrize(
@@ -182,11 +320,11 @@ def test_a_database_without_tables_or_state_is_refused_with_the_fix(engine: Engi
     db = Database(engine)
     Base.metadata.drop_all(engine)
 
-    with pytest.raises(StartupRefused, match="ksb db init"):
+    with pytest.raises(StartupRefused, match="ksb db upgrade"):
         factory.read_mode(db)
 
     Base.metadata.create_all(engine)  # tables, but no system_state row
-    with pytest.raises(StartupRefused, match="ksb db init"):
+    with pytest.raises(StartupRefused, match="ksb db upgrade"):
         factory.read_mode(db)
 
     db.create_schema()

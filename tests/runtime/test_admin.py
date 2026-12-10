@@ -150,13 +150,18 @@ def test_what_is_finished_or_in_another_mode_does_not_block(db: Database) -> Non
     assert _mode(db) is Mode.TESTNET  # the testnet engine reconciles what it finds there
 
 
-def test_live_is_refused_and_the_same_mode_changes_nothing(db: Database) -> None:
-    with pytest.raises(admin.Refused, match="pre-live"):
-        admin.switch_mode(db, Mode.LIVE, actor="cli", clock=FakeClock())
-
+def test_the_same_mode_changes_nothing(db: Database) -> None:
     assert admin.switch_mode(db, Mode.PAPER, actor="cli", clock=FakeClock()) is Mode.PAPER
     with db.transaction() as s:
         assert s.scalars(select(Event)).all() == []
+
+
+def test_live_is_switched_to_like_the_others_once_checked_by_the_caller(db: Database) -> None:
+    assert admin.switch_mode(db, Mode.LIVE, actor="cli", clock=FakeClock()) is Mode.PAPER
+
+    assert _mode(db) is Mode.LIVE
+    with db.transaction() as s:
+        assert s.scalars(select(Event.data)).one() == {"from": "paper", "to": "live"}
 
 
 # ---------------------------------------------------------------------- capital
@@ -223,16 +228,11 @@ def test_only_the_uninvested_cash_can_be_withdrawn(db: Database) -> None:
     assert amounts == [D("1000"), D("-450")]
 
 
-@pytest.mark.parametrize(("mode", "reason"), [(Mode.PAPER, "initial_balance"), (Mode.LIVE, "pre")])
-def test_capital_is_not_moved_by_hand_in_paper_or_live(
-    db: Database, mode: Mode, reason: str
-) -> None:
-    _set_mode(db, mode)
-
-    with pytest.raises(admin.Refused, match=reason):
+def test_capital_is_not_moved_by_hand_in_paper(db: Database) -> None:
+    with pytest.raises(admin.Refused, match="initial_balance"):
         admin.record_capital(
             db,
-            mode=mode,
+            mode=Mode.PAPER,
             kind=CapitalEventKind.DEPOSIT,
             amount=D("100"),
             asset=USDC,
@@ -240,6 +240,29 @@ def test_capital_is_not_moved_by_hand_in_paper_or_live(
             actor="cli",
             clock=FakeClock(),
         )
+
+
+def test_live_capital_is_its_own_and_bounded_by_the_live_account(db: Database) -> None:
+    _set_mode(db, Mode.TESTNET)
+    _move(db, CapitalEventKind.DEPOSIT, "5000", free="9000")
+    _set_mode(db, Mode.LIVE)
+
+    def deposit(amount: str, free: str) -> admin.CapitalView:
+        return admin.record_capital(
+            db,
+            mode=Mode.LIVE,
+            kind=CapitalEventKind.DEPOSIT,
+            amount=D(amount),
+            asset=USDC,
+            free_balance=D(free),
+            actor="cli",
+            clock=FakeClock(),
+        )
+
+    assert admin.capital_view(db).allocated == 0  # the testnet's capital is not the live one
+    with pytest.raises(admin.Refused, match="liberi"):
+        deposit("1500", free="1000")
+    assert deposit("1000", free="1000").allocated == D("1000")
 
 
 def test_a_move_meant_for_another_mode_or_not_positive_is_refused(db: Database) -> None:

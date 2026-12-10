@@ -29,6 +29,13 @@ def _sqlite_engine(path: Path) -> Engine:
     return engine
 
 
+@pytest.fixture(autouse=True)
+def _no_unlocked_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests read secrets from the environment they set up, never from a real unlock."""
+    monkeypatch.delenv("KSB_UNLOCK_DIR", raising=False)
+    monkeypatch.delenv("KSB_SECRETS_FILE", raising=False)
+
+
 @pytest.fixture(params=["sqlite", "postgresql"])
 def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
     if request.param == "sqlite":

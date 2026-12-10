@@ -619,10 +619,8 @@ def test_cancel_reaches_the_engine_only_for_an_entry(world: World) -> None:
     run(world, scenario)
 
 
-def test_mode_changes_through_the_engine_and_live_is_refused(world: World) -> None:
+def test_mode_changes_through_the_engine(world: World) -> None:
     async def scenario(h: Harness) -> None:
-        [live] = await h.send("/mode live")
-        assert "Fase 5" in live
         assert await h.send("/mode paper") == ["La modalità è già paper."]
         assert await h.send("/mode mars") == ["Uso: /mode paper|testnet|live"]
         assert commands(world) == []
@@ -637,12 +635,60 @@ def test_mode_changes_through_the_engine_and_live_is_refused(world: World) -> No
     run(world, scenario)
 
 
+def test_live_takes_two_confirmations_and_the_engine_checks_it(world: World) -> None:
+    checked: list[Mode] = []
+    world.commands.check_mode = checked.append
+
+    async def scenario(h: Harness) -> None:
+        [question] = await h.send("/mode live")
+        assert question.startswith("🔴 Passare da paper a LIVE?")
+        assert "denaro reale" in question and "IP del server" in question
+        command = last_command(world)
+        assert (command.status, command.args) == (
+            CommandStatus.PENDING_CONFIRMATION,
+            {"target": "live", "confirmations": 2},
+        )
+
+        [second] = await h.tap(h.button("Conferma"))
+        assert "🔴 Seconda conferma: il bot userà denaro reale" in second
+        assert last_command(world).status is CommandStatus.PENDING_CONFIRMATION
+        assert checked == []
+
+        [queued] = await h.tap(h.button("Sì, confermo"))
+        assert queued.endswith("⏳ Confermato: in attesa dell'engine…")
+        world.commands.run()
+        [outcome] = await h.advance(2)
+        assert outcome.startswith("Modalità cambiata: paper → live.")
+        assert "Capitale assegnato al bot in live: 0 USDC" in outcome
+        assert checked == [Mode.LIVE]
+        with world.db.transaction() as s:
+            assert system_state(s).mode is Mode.LIVE
+
+    run(world, scenario)
+
+
+def test_live_cancelled_at_the_second_confirmation_changes_nothing(world: World) -> None:
+    async def scenario(h: Harness) -> None:
+        await h.send("/mode live")
+        await h.tap(h.button("Conferma"))
+        [cancelled] = await h.tap(h.button("Annulla"))
+        assert cancelled.endswith("✖️ Annullato.")
+        assert last_command(world).status is CommandStatus.CANCELLED
+        world.commands.run()
+        with world.db.transaction() as s:
+            assert system_state(s).mode is Mode.PAPER
+
+    run(world, scenario)
+
+
 def test_mode_is_refused_while_something_is_open(world: World) -> None:
     world.open_position()
 
     async def scenario(h: Harness) -> None:
         [refused] = await h.send("/mode testnet")
         assert refused.startswith("In modalità paper ci sono ancora 1 posizioni e 2 ordini")
+        [live] = await h.send("/mode live")  # no confirmation asked: it could not pass
+        assert live == refused
         assert commands(world) == []
 
     run(world, scenario)

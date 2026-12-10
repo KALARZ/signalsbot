@@ -1,8 +1,11 @@
 """The engine process: signals, orders, protection, reconciliation and equity.
 
-``start`` runs once the lock is held: live mode is refused in this phase, every
-configured symbol must be listed by the exchange, a first paper run records the
-simulated account as the bot's capital, then a startup reconciliation runs.
+``start`` runs once the lock is held: in live the API key's permissions are
+checked (refused if it can do more than read and trade spot, or from any IP;
+if Binance does not answer, a warning and the start goes on: the switch to live
+checked it), every configured symbol must be listed by the exchange, a first
+paper run records the simulated account as the bot's capital, then a startup
+reconciliation runs.
 
 ``tick`` runs every ``signal_poll_seconds``:
 
@@ -90,6 +93,7 @@ class EngineService:
         clock: Clock,
         paper_capital: Decimal | None = None,
         strategies: StrategyRunner | None = None,
+        key_check: Callable[[], None] | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -107,6 +111,7 @@ class EngineService:
         self.venue = engine.venue
         self.paper_capital = paper_capital
         self.strategies = strategies
+        self.key_check = key_check
         self.fee_rate = settings.sizing.fee_rate_pct / HUNDRED
         self.stop_slippage = settings.sizing.stop_slippage_pct / HUNDRED
         self.log = get_logger("engine")
@@ -147,8 +152,6 @@ class EngineService:
 
     def start(self) -> None:
         """Startup checks and reconciliation. Call with the lock held."""
-        if self.mode is Mode.LIVE:
-            raise StartupRefused("la modalità live si abilita solo dopo i controlli pre-live")
         with self.db.transaction() as s:
             current = system_state(s).mode
         if current is not self.mode:
@@ -156,6 +159,8 @@ class EngineService:
                 f"nel database la modalità è {current.value}, l'engine era pronto per "
                 f"{self.mode.value}"
             )
+        if self.key_check is not None:
+            self._check_key(self.key_check)
         self.rules.refresh_if_stale(self.settings.symbols)
         self._rules_refresh.done(self.clock.now())
         missing = self.rules.missing(self.settings.symbols)
@@ -496,6 +501,21 @@ class EngineService:
                 )
         except Exception:
             self.log.warning("notification_not_saved", body=body)
+
+    def _check_key(self, key_check: Callable[[], None]) -> None:
+        """A key with too many permissions stops the start (StartupRefused); if Binance
+        cannot be asked, the start goes on with a warning."""
+        try:
+            key_check()
+        except ExchangeError as exc:
+            self.log.warning("key_permissions_unverified", error=str(exc))
+            self._notify(
+                Priority.WARNING,
+                messages.key_unverified(self.mode, str(exc)),
+                throttle_key="key_unverified",
+            )
+        else:
+            self.log.info("key_permissions_ok")
 
     def _notify_refused(self, reason: str) -> None:
         self._notify(

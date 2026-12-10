@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 from ksb.core.enums import Mode, PositionStatus
 from ksb.observability.messages import local_time, money, num, price, tag
-from ksb.runtime.modes import LIVE_REFUSED
 
 if TYPE_CHECKING:
     from ksb.telegram_bot.actions import (
@@ -507,8 +506,21 @@ def mode_same(mode: Mode) -> str:
     return f"La modalità è già {mode.value}."
 
 
-def mode_live_refused() -> str:
-    return LIVE_REFUSED[0].upper() + LIVE_REFUSED[1:] + "."
+def mode_live_confirm(current: Mode) -> str:
+    return (
+        f"🔴 Passare da {current.value} a LIVE? Da quel momento il bot opera con denaro "
+        "reale sul tuo conto Binance.\n"
+        "Prima del cambio l'engine verifica che la chiave API possa solo leggere e fare "
+        "trading spot, solo dall'IP del server, e che i simboli siano quotati: se qualcosa "
+        "non va, la modalità resta questa."
+    )
+
+
+def mode_live_second() -> str:
+    return (
+        "🔴 Seconda conferma: il bot userà denaro reale, con il capitale che hai registrato "
+        "per il live. Sei sicuro?"
+    )
 
 
 def mode_open_items(mode: Mode, positions: int, orders: int) -> str:

@@ -8,8 +8,8 @@
   resume): the engine is the only process with the exchange keys. See actions.py and
   runtime/commands.py.
 - Confirmations: buttons with a one-time token, valid 60 seconds and only for the user
-  who gave the command. Lifting the drawdown lock takes two (and the live mode will,
-  in Phase 5).
+  who gave the command. Lifting the drawdown lock and the switch to live take two; the
+  engine refuses a switch to live whose command does not record both.
 - A command that reaches the bot more than 60 seconds after it was sent (the bot or
   the network was down) is ignored, except /pause: an old tap must not act.
 - Notifications: the outbox goes to every allowed user, oldest first. Messages close
@@ -597,14 +597,14 @@ class ControlBot:
         if target is None:
             await self._reply(update, texts.mode_usage())
             return
-        if target is Mode.LIVE:
-            await self._reply(update, texts.mode_live_refused())
-            return
         mode, positions, orders = await self._run(self.panel.open_items)
         if target is mode:
             await self._reply(update, texts.mode_same(mode))
         elif positions or orders:
             await self._reply(update, texts.mode_open_items(mode, positions, orders))
+        elif target is Mode.LIVE:
+            question = texts.mode_live_confirm(mode)
+            await self._ask(update, CommandName.MODE, {"target": target.value}, question, 2)
         else:
             await self._queue(update, CommandName.MODE, {"target": target.value})
 
@@ -698,6 +698,8 @@ class ControlBot:
             return
         if result.name == CommandName.RESUME.value:
             second = f"{question}\n\n{texts.resume_second()}"
+        elif result.name == CommandName.MODE.value:
+            second = f"{question}\n\n{texts.mode_live_second()}"
         else:
             second = texts.second_confirm(question)
         if message is not None:

@@ -51,7 +51,7 @@ from ksb.ingestion.store import Stored, store_signal
 from ksb.observability.audit import record_event
 from ksb.observability.messages import num
 from ksb.portfolio.equity import HELD_STATUSES, allocated_capital, book_cash, realized_pnl
-from ksb.runtime.modes import LIVE_REFUSED, venue_name
+from ksb.runtime.modes import venue_name
 
 OPEN_ORDER_STATUSES = PENDING_ORDER_STATUSES | ACTIVE_ORDER_STATUSES
 RECENT_CAPITAL_EVENTS = 10
@@ -82,9 +82,11 @@ def open_items(session: Session, mode: Mode) -> tuple[int, int]:
 
 
 def switch_mode(db: Database, target: Mode, *, actor: str, clock: Clock) -> Mode:
-    """Set the mode to ``target`` and return the previous one. Hold the engine lock."""
-    if target is Mode.LIVE:
-        raise Refused(LIVE_REFUSED)
+    """Set the mode to ``target`` and return the previous one. Hold the engine lock.
+
+    The callers check the new mode first (``factory.mode_check``) and, for live, have
+    it confirmed twice.
+    """
     with db.transaction() as s:
         state = system_state(s, for_update=True)
         current = state.mode
@@ -159,8 +161,6 @@ def check_capital_mode(mode: Mode) -> None:
             "in paper il capitale è paper.initial_balance del file di configurazione, "
             "registrato dall'engine al primo avvio"
         )
-    if mode is Mode.LIVE:
-        raise Refused(LIVE_REFUSED)
 
 
 def record_capital(

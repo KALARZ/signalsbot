@@ -109,13 +109,40 @@ def test_startup_reconciles_then_the_engine_runs(world: World) -> None:
     assert (heartbeat.status, heartbeat.details["reconciled"]) == ("running", True)
 
 
-def test_live_mode_is_refused(world: World) -> None:
-    _set_mode(world, Mode.LIVE)
-    service = _service(world)
-    service.mode = Mode.LIVE
+def test_a_key_with_too_many_permissions_stops_the_start(world: World) -> None:
+    def unsafe() -> None:
+        raise StartupRefused("chiave API di Binance non sicura per il live: prelievi")
 
-    with pytest.raises(StartupRefused, match="controlli pre-live"):
+    service = _service(world, key_check=unsafe)
+
+    with pytest.raises(StartupRefused, match="prelievi"):
         service.start()
+    assert service.started_at is None
+
+
+def test_a_key_that_cannot_be_checked_is_reported_and_the_engine_starts(world: World) -> None:
+    checks: list[str] = []
+
+    def no_answer() -> None:
+        checks.append("asked")
+        raise ExchangeUnavailable("Binance HTTP 503")
+
+    service = _service(world, key_check=no_answer)
+    service.start()
+
+    assert checks == ["asked"] and service.started_at is not None
+    [warning] = [b for b in world.notifications(Priority.WARNING) if "permessi" in b]
+    assert "Binance HTTP 503" in warning
+
+
+def test_a_safe_key_starts_the_engine_quietly(world: World) -> None:
+    checks: list[str] = []
+    service = _service(world, key_check=lambda: checks.append("ok"))
+
+    service.start()
+
+    assert checks == ["ok"] and service.started_at is not None
+    assert world.notifications(Priority.WARNING) == []
 
 
 def test_a_mode_different_from_the_database_is_refused_and_reported(world: World) -> None:

@@ -57,8 +57,17 @@ class Database:
             yield session
 
     def create_schema(self) -> None:
-        """Create missing tables and the system_state row (paper mode). Idempotent."""
+        """Tests and development: the tables straight from the models, marked as the latest
+        migration, and the system_state row. Idempotent. The servers use migrations
+        (``ksb db upgrade``)."""
+        from ksb.db import migrate  # Alembic is needed here only
+
         Base.metadata.create_all(self.engine)
+        migrate.stamp_if_unversioned(self.engine)
+        self.ensure_system_state()
+
+    def ensure_system_state(self) -> None:
+        """The single system_state row, in paper mode, if it is missing."""
         with self.transaction() as session:
             if session.get(SystemState, 1) is None:
                 session.add(SystemState(id=1, mode=Mode.PAPER))
@@ -71,7 +80,7 @@ def system_state(session: Session, *, for_update: bool = False) -> SystemState:
         query = query.with_for_update()
     state = session.scalars(query).one_or_none()
     if state is None:
-        raise RuntimeError("system_state is missing: run 'ksb db init'")
+        raise RuntimeError("system_state is missing: run 'ksb db upgrade'")
     return state
 
 

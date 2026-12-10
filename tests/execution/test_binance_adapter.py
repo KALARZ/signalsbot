@@ -641,6 +641,50 @@ def test_account_endpoints_need_keys(binance: FakeBinance) -> None:
     assert binance.calls == []
 
 
+def _real_account(binance: FakeBinance) -> BinanceAdapter:
+    adapter = BinanceAdapter(
+        api_key="real-key",
+        api_secret="real-secret",
+        testnet=False,
+        quote_asset="USDC",
+        clock=FakeClock(),
+        sleep=lambda _seconds: None,
+    )
+    adapter._client.enableRateLimit = False
+    adapter._client.session.mount("https://", binance)
+    return adapter
+
+
+def test_the_key_permissions_come_signed_from_the_real_exchange(binance: FakeBinance) -> None:
+    adapter = _real_account(binance)
+    answer = {"ipRestrict": True, "enableWithdrawals": False, "createTime": 1623840271000}
+    binance.answer("GET", "/sapi/v1/account/apiRestrictions", answer)
+
+    assert adapter.fetch_key_permissions() == answer
+
+    call = binance.last("GET", "/sapi/v1/account/apiRestrictions")
+    assert call.headers["X-MBX-APIKEY"] == "real-key"
+    assert "signature" in call.params and "timestamp" in call.params
+
+
+def test_unreadable_or_missing_key_permissions_are_a_failed_read(binance: FakeBinance) -> None:
+    adapter = _real_account(binance)
+    binance.answer("GET", "/sapi/v1/account/apiRestrictions", ["not", "an", "object"])
+    with pytest.raises(ExchangeUnavailable, match="unreadable"):
+        adapter.fetch_key_permissions()
+
+    binance.answers.clear()
+    binance.answer("GET", "/sapi/v1/account/apiRestrictions", error(-2015, "Invalid API-key, IP, or permissions for action."), status=401)  # fmt: skip
+    with pytest.raises(ExchangeUnavailable, match="-2015"):
+        adapter.fetch_key_permissions()
+
+
+def test_the_testnet_has_no_key_permissions(binance: FakeBinance, adapter: BinanceAdapter) -> None:
+    with pytest.raises(RuntimeError, match="testnet"):
+        adapter.fetch_key_permissions()
+    assert binance.calls == []
+
+
 def test_timeout_and_time_window_come_from_the_settings(binance: FakeBinance) -> None:
     adapter = BinanceAdapter(
         api_key="test-key",

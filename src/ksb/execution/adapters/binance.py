@@ -305,6 +305,17 @@ class BinanceAdapter(BrokerAdapter):
 
         return _parsed(parse)
 
+    def fetch_key_permissions(self) -> dict[str, Any]:
+        """What the API key may do, as Binance states it (``/sapi/v1/account/apiRestrictions``).
+
+        Only on the real exchange: the testnet has no such endpoint.
+        """
+        if self.testnet:
+            raise RuntimeError("the testnet does not report the permissions of its keys")
+        client = self._private()
+        data = self._read(lambda: client.sapiGetAccountApiRestrictions())
+        return _parsed(lambda: dict(data))
+
     def place_order(self, request: OrderRequest) -> OrderSnapshot:
         params = _order_params(request)
         client = self._private()

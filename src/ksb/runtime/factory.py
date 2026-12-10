@@ -1,9 +1,10 @@
 """Builds the processes from the settings file, the secrets and the mode in the database.
 
 The exchange follows the mode stored in the database, never a flag: paper uses
-the simulator on Binance's public prices (no keys), testnet uses the testnet
-keys only, and live is refused until the pre-live checks exist (Phase 5). The
-real-account keys are never read here.
+the simulator on Binance's public prices (no keys), testnet the testnet keys,
+live the real account's keys (read only from the unlocked secrets file). Before
+the switch to live, and at every live start, the key's permissions are checked
+(``key_permissions``).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from sqlalchemy import inspect
 from ksb.config.settings import Secrets, Settings
 from ksb.core.enums import Mode
 from ksb.core.timeutil import Clock
+from ksb.db import migrate
 from ksb.db.models import SystemState
 from ksb.db.session import Database, system_state
 from ksb.execution.adapters.base import BrokerAdapter, ExchangeError
@@ -32,11 +34,12 @@ from ksb.execution.reconcile import Reconciler
 from ksb.guardian.service import DirectAlerts, Guardian, GuardianVenue, TelegramDirect
 from ksb.observability.logging import get_logger
 from ksb.risk.manager import RiskManager
+from ksb.runtime import key_permissions
 from ksb.runtime.commands import CommandExecutor
 from ksb.runtime.engine import EngineService
 from ksb.runtime.errors import StartupRefused
 from ksb.runtime.locks import lock_for
-from ksb.runtime.modes import LIVE_REFUSED, venue_name
+from ksb.runtime.modes import venue_name
 from ksb.runtime.pipeline import SignalPipeline
 from ksb.validation.validator import SignalValidator
 
@@ -44,7 +47,7 @@ if TYPE_CHECKING:
     from ksb.telegram_bot.bot import ControlBot
 
 HUNDRED = Decimal(100)
-NOT_INITIALIZED = "database non inizializzato: esegui 'ksb db init'"
+NOT_INITIALIZED = "database non inizializzato: esegui 'ksb db upgrade'"
 
 log = get_logger("factory")
 
@@ -54,9 +57,15 @@ def open_database(secrets: Secrets) -> Database:
 
 
 def read_mode(db: Database) -> Mode:
-    """The mode in force. Raises ``DATABASE_DOWN`` errors while the database cannot be reached."""
+    """The mode in force, on a database at the latest migration.
+
+    Raises ``DATABASE_DOWN`` errors while the database cannot be reached.
+    """
     if not inspect(db.engine).has_table(SystemState.__tablename__):
         raise StartupRefused(NOT_INITIALIZED)
+    issue = migrate.problem(db.engine)
+    if issue is not None:
+        raise StartupRefused(issue)
     with db.transaction() as s:
         try:
             return system_state(s).mode
@@ -91,12 +100,40 @@ def testnet_exchange(settings: Settings, secrets: Secrets, clock: Clock) -> Bina
     )
 
 
-def exchange_for(mode: Mode, settings: Settings, secrets: Secrets, clock: Clock) -> BrokerAdapter:
-    """The exchange the engine trades on in ``mode``."""
+def live_exchange(settings: Settings, secrets: Secrets, clock: Clock) -> BinanceAdapter:
+    """The real Binance account: money, not a test."""
+    key, secret = secrets.binance_api_key, secrets.binance_api_secret
+    if key is None or secret is None:
+        raise StartupRefused(
+            "modalità live: mancano KSB_BINANCE_API_KEY o KSB_BINANCE_API_SECRET "
+            "(impostale con 'ksb secrets set', poi 'ksb unlock')"
+        )
+    return BinanceAdapter(
+        api_key=key.get_secret_value(),
+        api_secret=secret.get_secret_value(),
+        testnet=False,
+        quote_asset=settings.quote_asset,
+        clock=clock,
+        timeout_seconds=settings.execution.request_timeout_seconds,
+        recv_window_ms=settings.execution.recv_window_ms,
+    )
+
+
+def account_exchange(
+    mode: Mode, settings: Settings, secrets: Secrets, clock: Clock
+) -> BinanceAdapter:
+    """The Binance account of ``mode``: the testnet's or the real one (not in paper)."""
     if mode is Mode.LIVE:
-        raise StartupRefused(LIVE_REFUSED)
+        return live_exchange(settings, secrets, clock)
     if mode is Mode.TESTNET:
         return testnet_exchange(settings, secrets, clock)
+    raise ValueError("paper trading has no Binance account")
+
+
+def exchange_for(mode: Mode, settings: Settings, secrets: Secrets, clock: Clock) -> BrokerAdapter:
+    """The exchange the engine trades on in ``mode``."""
+    if mode is not Mode.PAPER:
+        return account_exchange(mode, settings, secrets, clock)
     return PaperAdapter(
         market=market_data(settings, clock),
         clock=clock,
@@ -108,23 +145,27 @@ def exchange_for(mode: Mode, settings: Settings, secrets: Secrets, clock: Clock)
 
 
 def mode_check(settings: Settings, secrets: Secrets, clock: Clock) -> Callable[[Mode], None]:
-    """What /mode checks before changing the mode: the exchange of the new mode answers
-    (with the keys, on the testnet) and lists every symbol of the basket."""
+    """What is checked before changing the mode: the exchange of the new mode answers
+    and lists every symbol of the basket; testnet and live accept their keys; for live,
+    the key may only read and trade spot, from this server's IP address only.
+
+    Raises ``StartupRefused``, or ``ExchangeError`` when the exchange cannot be asked.
+    """
 
     def check(mode: Mode) -> None:
-        if mode is Mode.LIVE:
-            raise StartupRefused(LIVE_REFUSED)
         exchange = (
-            testnet_exchange(settings, secrets, clock)
-            if mode is Mode.TESTNET
-            else market_data(settings, clock)
+            market_data(settings, clock)
+            if mode is Mode.PAPER
+            else account_exchange(mode, settings, secrets, clock)
         )
         rules = exchange.load_rules(settings.symbols)
         missing = [symbol for symbol in settings.symbols if symbol not in rules]
         if missing:
             raise StartupRefused("simboli non quotati: " + ", ".join(missing))
-        if mode is Mode.TESTNET:
+        if mode is not Mode.PAPER:
             exchange.fetch_balances()  # the keys are accepted
+        if mode is Mode.LIVE:
+            key_permissions.check(exchange)
 
     return check
 
@@ -146,7 +187,8 @@ def build_engine(
 
     cfg = settings.execution
     health = _health(settings, clock)
-    adapter = MonitoredAdapter(exchange_for(mode, settings, secrets, clock), health)
+    exchange = exchange_for(mode, settings, secrets, clock)
+    adapter = MonitoredAdapter(exchange, health)
     rules = RulesBook(adapter, settings.symbols, clock)
     desk = OrderDesk(db=db, adapter=adapter, rules=rules, mode=mode, config=cfg, clock=clock)
     engine = ExecutionEngine(db=db, desk=desk, settings=settings, clock=clock)
@@ -178,6 +220,7 @@ def build_engine(
         lock=lock_for(db.engine, "engine"),
         clock=clock,
         paper_capital=settings.paper.initial_balance if mode is Mode.PAPER else None,
+        key_check=_key_check(exchange) if mode is Mode.LIVE else None,
         strategies=StrategyRunner(
             db=db,
             settings=settings,
@@ -187,6 +230,12 @@ def build_engine(
             clock=clock,
         ),
     )
+
+
+def _key_check(exchange: BrokerAdapter) -> Callable[[], None]:
+    if not isinstance(exchange, BinanceAdapter):  # pragma: no cover - live is Binance
+        raise TypeError("live trades on Binance")
+    return lambda: key_permissions.check(exchange)
 
 
 def direct_alerts(settings: Settings, secrets: Secrets) -> TelegramDirect:
@@ -209,13 +258,11 @@ def build_guardian(
     alerts: DirectAlerts,
 ) -> Guardian:
     venue: GuardianVenue
-    if mode is Mode.LIVE:
-        raise StartupRefused(LIVE_REFUSED)
-    if mode is Mode.TESTNET:
-        exchange = testnet_exchange(settings, secrets, clock)
-        venue = MonitoredAdapter(exchange, _health(settings, clock))
-    else:
+    if mode is Mode.PAPER:
         venue = PaperGuardianVenue(market_data(settings, clock))
+    else:
+        exchange = account_exchange(mode, settings, secrets, clock)
+        venue = MonitoredAdapter(exchange, _health(settings, clock))
     return Guardian(
         db=db,
         settings=settings,

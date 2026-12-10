@@ -1,9 +1,12 @@
 """Command line: the long-running processes and the operator's commands.
 
-    ksb db init                        create the tables (the mode starts as paper)
+    ksb secrets set [NAME...] | import FILE   the encrypted secrets file
+    ksb unlock                         decrypt the secrets into RAM for the processes
+    ksb db upgrade                     create or migrate the schema (db init: the same)
     ksb engine | guardian | api        run a process until SIGTERM or Ctrl-C
     ksb telegram                       the Telegram bot, until SIGTERM or Ctrl-C
-    ksb mode paper|testnet             change the mode (engine stopped, nothing open)
+    ksb mode paper|testnet|live        change the mode (engine stopped, nothing open;
+                                       live: pre-live checks and two typed confirmations)
     ksb capital show | deposit N | withdraw N
     ksb signal inject buy|close SYMBOL --strategy NAME [...]
     ksb status
@@ -12,7 +15,10 @@
     ksb backtest STRATEGY SYMBOL TIMEFRAME PERIOD   one backtest with the current parameters
 
 Settings come from the YAML file (``--config``, else ``$KSB_CONFIG``, else
-config/settings.yaml); secrets from environment variables only.
+config/settings.yaml). Secrets come from the files written by ``ksb unlock`` when
+``$KSB_UNLOCK_DIR`` is set: each process reads its own, and the long-running ones
+wait for it (after a reboot, until someone unlocks). Without it, from environment
+variables (development), except the keys of the real account.
 
 Exit codes: 0 done, or stopped on request; 1 unexpected error; 2 refused: the
 configuration, the command or the state must be fixed first, and starting
@@ -42,14 +48,18 @@ from typing import Protocol
 from ksb.config.settings import Secrets, Settings, load_settings
 from ksb.core.enums import Action, CapitalEventKind, EntryOrderType, Mode, SignalStatus, Timeframe
 from ksb.core.timeutil import Clock, SystemClock
+from ksb.db import migrate
 from ksb.db.session import DATABASE_DOWN, Database
 from ksb.execution.adapters.base import ExchangeError
 from ksb.guardian.service import DirectAlerts
 from ksb.observability import messages
 from ksb.observability.logging import configure_logging, get_logger
-from ksb.runtime import admin, factory, modes
+from ksb.runtime import admin, factory
 from ksb.runtime.errors import LockLost, ModeChanged, StartupRefused
 from ksb.runtime.locks import lock_for
+from ksb.security import commands as secret_commands
+from ksb.security.unlocked import load_secrets
+from ksb.security.vault import SecretsError
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -65,6 +75,9 @@ VERDICTS = {  # final statuses of a signal
     SignalStatus.ERROR: "errore durante l'esecuzione, vedi le notifiche",
 }
 NUMBER = re.compile(r"^\d{1,20}(\.\d{1,18})?$")  # no sign, no exponent: "1e5" is a typo here
+WAITING = ("engine", "guardian", "telegram", "api")  # processes that wait for ksb unlock
+UNLOCK_POLL_SECONDS = 2.0
+UNLOCK_LOG_SECONDS = 600.0
 
 log = get_logger("cli")
 
@@ -232,23 +245,53 @@ def cmd_telegram(args: argparse.Namespace, secrets: Secrets) -> int:
 # ====================================================================== operator
 
 
-def cmd_db_init(args: argparse.Namespace, secrets: Secrets) -> int:
+def operator_database(secrets: Secrets) -> Database:
+    """The database for an operator command, refused unless it is at the latest migration."""
     db = factory.open_database(secrets)
-    db.create_schema()
-    print(f"Database pronto. Modalità: {factory.read_mode(db).value}.")
+    factory.read_mode(db)
+    return db
+
+
+def cmd_db_upgrade(args: argparse.Namespace, secrets: Secrets) -> int:
+    db = factory.open_database(secrets)
+    try:
+        result = migrate.upgrade(db.engine)
+    except migrate.SchemaMismatch as exc:
+        raise admin.Refused(
+            "il database non corrisponde allo schema atteso e non lo tocco. Differenze: "
+            + "; ".join(exc.differences)
+        ) from None
+    except migrate.UnknownRevision as exc:
+        raise admin.Refused(migrate.unknown_revision(str(exc))) from None
+    db.ensure_system_state()
+    done = {
+        "created": f"Database creato (revisione {result.after}).",
+        "adopted": (
+            f"Database esistente uguale allo schema atteso: segnato come revisione "
+            f"{result.after}, senza modifiche ai dati."
+        ),
+        "migrated": f"Database aggiornato dalla revisione {result.before} alla {result.after}.",
+        "current": f"Database già aggiornato (revisione {result.after}).",
+    }
+    print(f"{done[result.how]} Modalità: {factory.read_mode(db).value}.")
     return EXIT_OK
 
 
 def cmd_mode(args: argparse.Namespace, secrets: Secrets) -> int:
     target = Mode(args.target)
-    if target is Mode.LIVE:
-        raise admin.Refused(modes.LIVE_REFUSED)
-    db = factory.open_database(secrets)
+    settings = read_settings(args)
+    db = operator_database(secrets)
+    clock = SystemClock()
     lock = lock_for(db.engine, "engine")
     if not lock.acquire():
         raise admin.Refused("l'engine è in funzione: fermalo prima di cambiare modalità")
     try:
-        previous = admin.switch_mode(db, target, actor=ACTOR, clock=SystemClock())
+        current = factory.read_mode(db)
+        going_live = target is Mode.LIVE and current is not Mode.LIVE
+        if going_live and not confirm_live(db, current, settings, secrets, clock):
+            print(f"Annullato: la modalità resta {current.value}.")
+            return EXIT_OK
+        previous = admin.switch_mode(db, target, actor=ACTOR, clock=clock)
     finally:
         lock.release()
     if previous is target:
@@ -258,13 +301,60 @@ def cmd_mode(args: argparse.Namespace, secrets: Secrets) -> int:
             f"Modalità cambiata: {previous.value} → {target.value}. "
             "Avvia l'engine; il guardian si adegua da solo."
         )
+    if target is Mode.LIVE and previous is not target:
+        print_capital(admin.capital_view(db), settings.quote_asset)
+        print(
+            "Il bot apre posizioni solo con il capitale assegnato: registralo con "
+            "'ksb capital deposit IMPORTO'."
+        )
     return EXIT_OK
+
+
+LIVE_FIRST = "live"
+LIVE_SECOND = "denaro reale"
+
+
+def confirm_live(
+    db: Database, current: Mode, settings: Settings, secrets: Secrets, clock: Clock
+) -> bool:
+    """The pre-live checks, then two confirmations typed at a terminal. Engine lock held."""
+    if not sys.stdin.isatty():
+        raise admin.Refused("il passaggio a live va confermato due volte da un terminale")
+    with db.transaction() as s:
+        positions, orders = admin.open_items(s, current)
+    if positions or orders:
+        raise admin.Refused(
+            f"in modalità {current.value} ci sono ancora {positions} posizioni e "
+            f"{orders} ordini aperti: chiudili prima di cambiare modalità"
+        )
+    print("Controlli pre-live: chiave API, simboli, saldo...")
+    try:
+        factory.mode_check(settings, secrets, clock)(Mode.LIVE)
+    except ExchangeError as exc:
+        raise admin.Refused(f"Binance non ha risposto ai controlli pre-live: {exc}") from None
+    free = free_balance(settings, secrets, clock, Mode.LIVE)
+    print(
+        "Chiave API: solo lettura e trading spot, solo dall'IP di questo server. "
+        f"Simboli quotati: {len(settings.symbols)}. "
+        f"Saldo libero sul conto: {messages.num(free)} {settings.quote_asset}."
+    )
+    print(f"ATTENZIONE: in live il bot opera con denaro reale. Modalità attuale: {current.value}.")
+    return typed(f"Prima conferma: scrivi '{LIVE_FIRST}': ", LIVE_FIRST) and typed(
+        f"Seconda conferma: scrivi '{LIVE_SECOND}': ", LIVE_SECOND
+    )
+
+
+def typed(prompt: str, expected: str) -> bool:
+    try:
+        return input(prompt).strip().lower() == expected
+    except EOFError:
+        return False
 
 
 def cmd_capital(args: argparse.Namespace, secrets: Secrets) -> int:
     settings = read_settings(args)
     asset = settings.quote_asset
-    db = factory.open_database(secrets)
+    db = operator_database(secrets)
     if args.action == "show":
         print_capital(admin.capital_view(db), asset)
         return EXIT_OK
@@ -276,7 +366,7 @@ def cmd_capital(args: argparse.Namespace, secrets: Secrets) -> int:
     admin.check_capital_mode(mode)
     free = None
     if kind is CapitalEventKind.DEPOSIT:
-        free = free_balance(settings, secrets, clock)
+        free = free_balance(settings, secrets, clock, mode)
     before = admin.capital_view(db)
     after = before.allocated + (amount if kind is CapitalEventKind.DEPOSIT else -amount)
     verb = "Deposito" if kind is CapitalEventKind.DEPOSIT else "Prelievo"
@@ -306,9 +396,9 @@ def cmd_capital(args: argparse.Namespace, secrets: Secrets) -> int:
     return EXIT_OK
 
 
-def free_balance(settings: Settings, secrets: Secrets, clock: Clock) -> Decimal:
-    """The account's free quote balance on the testnet (the only mode with deposits now)."""
-    balances = factory.testnet_exchange(settings, secrets, clock).fetch_balances()
+def free_balance(settings: Settings, secrets: Secrets, clock: Clock, mode: Mode) -> Decimal:
+    """The free quote balance of the Binance account of ``mode`` (testnet or live)."""
+    balances = factory.account_exchange(mode, settings, secrets, clock).fetch_balances()
     entry = balances.get(settings.quote_asset)
     return Decimal(0) if entry is None else entry.free
 
@@ -323,7 +413,7 @@ def confirm() -> bool:
 
 
 def cmd_signal_inject(args: argparse.Namespace, secrets: Secrets) -> int:
-    db = factory.open_database(secrets)
+    db = operator_database(secrets)
     clock = SystemClock()
     stored = admin.inject_signal(
         db,
@@ -378,7 +468,7 @@ def cmd_status(args: argparse.Namespace, secrets: Secrets) -> int:
     settings = read_settings(args)
     asset = settings.quote_asset
     clock = SystemClock()
-    info = admin.status(factory.open_database(secrets), clock)
+    info = admin.status(operator_database(secrets), clock)
     now = clock.now()
     print(f"Modalità: {info.mode.value}")
     if info.entries_allowed:
@@ -483,17 +573,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMANDO")
 
+    vault = commands.add_parser("secrets", help="file cifrato dei segreti").add_subparsers(
+        dest="secrets_command", required=True, metavar="AZIONE"
+    )
+    change = vault.add_parser("set", help="crea o modifica i segreti (valori nascosti)")
+    change.add_argument("names", nargs="*", metavar="NOME", help="solo questi (predefinito: tutti)")
+    change.set_defaults(handler=secret_commands.cmd_secrets_set, standalone=True)
+    load = vault.add_parser("import", help="importa i segreti di un file .env")
+    load.add_argument("file", help="es. .env")
+    load.set_defaults(handler=secret_commands.cmd_secrets_import, standalone=True)
+    commands.add_parser(
+        "unlock", help="decifra i segreti in RAM per i processi (dopo ogni riavvio)"
+    ).set_defaults(handler=secret_commands.cmd_unlock, standalone=True)
+
     db = commands.add_parser("db", help="database").add_subparsers(
         dest="db_command", required=True, metavar="AZIONE"
     )
-    db.add_parser("init", help="crea le tabelle (modalità iniziale: paper)").set_defaults(
-        handler=cmd_db_init
-    )
+    for name, text in (
+        ("upgrade", "crea o aggiorna lo schema del database (migrazioni)"),
+        ("init", "come upgrade (nome di prima)"),
+    ):
+        db.add_parser(name, help=text).set_defaults(handler=cmd_db_upgrade)
 
-    commands.add_parser("engine", help="avvia l'engine").set_defaults(handler=cmd_engine)
-    commands.add_parser("guardian", help="avvia il guardian").set_defaults(handler=cmd_guardian)
-    commands.add_parser("api", help="avvia l'API dei webhook").set_defaults(handler=cmd_api)
-    commands.add_parser("telegram", help="avvia il bot Telegram").set_defaults(handler=cmd_telegram)
+    for name, text, run in (
+        ("engine", "avvia l'engine", cmd_engine),
+        ("guardian", "avvia il guardian", cmd_guardian),
+        ("api", "avvia l'API dei webhook", cmd_api),
+        ("telegram", "avvia il bot Telegram", cmd_telegram),
+    ):
+        commands.add_parser(name, help=text).set_defaults(handler=run, process=name)
 
     mode = commands.add_parser("mode", help="cambia modalità (engine fermo, nulla di aperto)")
     mode.add_argument("target", choices=[m.value for m in Mode])
@@ -569,24 +677,43 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if getattr(args, "offline", False):  # research: no database, no keys
-        configure_logging(level=args.log_level, secrets=[])
-        offline: Callable[[argparse.Namespace], int] = args.handler
-        return run_command(args, lambda: offline(args))
+    configure_logging(level=args.log_level, secrets=[])
+    if getattr(args, "offline", False) or getattr(args, "standalone", False):
+        # Research: no database, no keys. Secrets and unlock: only the passphrase.
+        alone: Callable[[argparse.Namespace], int] = args.handler
+        return run_command(args, lambda: alone(args))
+    process = getattr(args, "process", "cli")
     try:
-        secrets = Secrets.from_env()
-    except ValueError as exc:
+        secrets = load_secrets(process, wait=unlock_waiter(process) if process in WAITING else None)
+    except SecretsError as exc:
         print(f"Errore nei segreti: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    if secrets is None:
+        return EXIT_OK
     configure_logging(level=args.log_level, secrets=secrets.secret_values())
     handler: Callable[[argparse.Namespace, Secrets], int] = args.handler
     return run_command(args, lambda: handler(args, secrets))
 
 
+def unlock_waiter(process: str) -> Callable[[], bool]:
+    """Wait a little for ``ksb unlock``, saying so now and then. SIGTERM stops the process."""
+    said: list[float] = []
+
+    def wait() -> bool:
+        now = time.monotonic()
+        if not said or now - said[0] >= UNLOCK_LOG_SECONDS:
+            log.warning("waiting_for_unlock", process=process, hint="ksb unlock")
+            said[:] = [now]
+        time.sleep(UNLOCK_POLL_SECONDS)
+        return True
+
+    return wait
+
+
 def run_command(args: argparse.Namespace, command: Callable[[], int]) -> int:
     try:
         return command()
-    except (StartupRefused, admin.Refused) as exc:
+    except (StartupRefused, admin.Refused, SecretsError) as exc:
         log.error("refused", command=args.command, reason=str(exc))
         print(f"Rifiutato: {exc}", file=sys.stderr)
         return EXIT_REFUSED

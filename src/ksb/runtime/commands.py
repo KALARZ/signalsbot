@@ -51,13 +51,14 @@ from ksb.execution.adapters.base import ExchangeError
 from ksb.execution.engine import PROTECTIVE, CloseOutcome, ExecutionEngine
 from ksb.observability.audit import record_event
 from ksb.observability.logging import get_logger
-from ksb.observability.messages import CLOSE_OUTCOME_TEXT, closes_done, resumed
+from ksb.observability.messages import CLOSE_OUTCOME_TEXT, closes_done, num, resumed
 from ksb.portfolio.equity import (
     HELD_STATUSES,
     RESET_DAILY,
     RESET_PEAK,
     RESET_WEEKLY,
     MissingPrice,
+    allocated_capital,
     check_losses,
     value_portfolio,
     write_reset,
@@ -66,7 +67,6 @@ from ksb.risk.limits import current_limits
 from ksb.risk.manager import record_manual_close
 from ksb.runtime import admin
 from ksb.runtime.errors import StartupRefused
-from ksb.runtime.modes import LIVE_REFUSED
 
 ACTOR = "engine"
 BATCH = 10
@@ -170,10 +170,16 @@ class CommandExecutor:
         with self.db.transaction() as s:
             command = s.get_one(Command, command_id)
             name, args, user_id = command.name, dict(command.args or {}), command.user_id
+            # Two taps: the telegram process asked for them, and the first one was recorded.
+            twice = (
+                command.requires_confirmation
+                and command.confirmed_at is not None
+                and args.get("confirmations") == 2
+            )
         actor = f"telegram:{user_id}"
         self.log.info("command_started", command=command_id, name=name, args=args)
         try:
-            outcome = self._dispatch(command_id, CommandName(name), args, actor)
+            outcome = self._dispatch(command_id, CommandName(name), args, actor, twice=twice)
         except DATABASE_DOWN:
             raise
         except Exception:
@@ -200,7 +206,13 @@ class CommandExecutor:
         self.log.info("command_finished", command=command_id, name=name, ok=outcome.ok)
 
     def _dispatch(
-        self, command_id: int, name: CommandName, args: dict[str, Any], actor: str
+        self,
+        command_id: int,
+        name: CommandName,
+        args: dict[str, Any],
+        actor: str,
+        *,
+        twice: bool = False,
     ) -> Outcome:
         if name is CommandName.CLOSE:
             return self._close(command_id, str(args.get("symbol", "")))
@@ -209,7 +221,7 @@ class CommandExecutor:
         if name is CommandName.CANCEL:
             return self._cancel(args.get("order_id"))
         if name is CommandName.MODE:
-            return self._mode(args.get("target"), actor)
+            return self._mode(args.get("target"), actor, confirmed_twice=twice)
         if name is CommandName.RESUME:
             return self._resume(args, actor)
         raise ValueError(f"not an engine command: {name}")
@@ -298,15 +310,15 @@ class CommandExecutor:
 
     # ================================================================== mode
 
-    def _mode(self, raw_target: Any, actor: str) -> Outcome:
+    def _mode(self, raw_target: Any, actor: str, *, confirmed_twice: bool = False) -> Outcome:
         try:
             target = Mode(raw_target)
         except ValueError:
             return _refused("Modalità non valida.")
         if target is self.mode:
             return Outcome(True, f"La modalità è già {target.value}.")
-        if target is Mode.LIVE:
-            return _refused(LIVE_REFUSED[0].upper() + LIVE_REFUSED[1:] + ".")
+        if target is Mode.LIVE and not confirmed_twice:
+            return _refused("Il passaggio a live richiede due conferme: usa /mode live.")
         with self.db.transaction() as s:
             positions, orders = admin.open_items(s, self.mode)
         if positions or orders:
@@ -323,10 +335,19 @@ class CommandExecutor:
         except admin.Refused as exc:
             return _refused(f"Modalità non cambiata: {exc}.")
         self.switched_to = target
+        capital = ""
+        if target is Mode.LIVE:
+            with self.db.transaction() as s:
+                allocated = allocated_capital(s, Mode.LIVE)
+            capital = (
+                f" Capitale assegnato al bot in live: {num(allocated)} "
+                f"{self.settings.quote_asset}. Il bot apre posizioni solo con questo: "
+                "cambialo dal server con 'ksb capital deposit IMPORTO'."
+            )
         return Outcome(
             True,
             f"Modalità cambiata: {self.mode.value} → {target.value}. L'engine riparte in "
-            f"{target.value} con una riconciliazione; il guardian si adegua da solo.",
+            f"{target.value} con una riconciliazione; il guardian si adegua da solo.{capital}",
         )
 
     # ================================================================== resume

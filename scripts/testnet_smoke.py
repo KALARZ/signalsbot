@@ -1,7 +1,8 @@
 """Exercise the Binance adapter on the spot testnet with real orders (play money).
 
-Run it from the VPS or a PC (Binance answers 451 from some cloud regions), with
-the testnet keys in the environment:
+Run it from the VPS or a PC (Binance answers 451 from some cloud regions). The
+testnet keys come from the unlocked secrets (``KSB_UNLOCK_DIR``, as in Docker:
+see docs/INSTALL.md) or, in development, from the environment:
 
     export KSB_BINANCE_TESTNET_API_KEY=...
     export KSB_BINANCE_TESTNET_API_SECRET=...
@@ -17,7 +18,6 @@ to paste back.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -43,6 +43,8 @@ from ksb.execution.adapters.base import (
 )
 from ksb.execution.adapters.binance import BinanceAdapter
 from ksb.observability.logging import configure_logging
+from ksb.security import unlocked
+from ksb.security.vault import SecretsError
 
 TESTNET_URL = "https://testnet.binance.vision/"
 DEFAULT_SYMBOL = "BTC/USDT"
@@ -597,11 +599,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", help="controlla anche che il paniere sia quotato sul testnet")
     args = parser.parse_args(argv)
 
-    key = os.environ.get("KSB_BINANCE_TESTNET_API_KEY")
-    secret = os.environ.get("KSB_BINANCE_TESTNET_API_SECRET")
+    try:
+        values = unlocked.raw_values("cli")
+    except SecretsError as exc:
+        print(f"Errore nei segreti: {exc}", file=sys.stderr)
+        return 2
+    key = values.get("KSB_BINANCE_TESTNET_API_KEY")
+    secret = values.get("KSB_BINANCE_TESTNET_API_SECRET")
     if not key or not secret:
         print(
-            "Imposta KSB_BINANCE_TESTNET_API_KEY e KSB_BINANCE_TESTNET_API_SECRET", file=sys.stderr
+            "Mancano KSB_BINANCE_TESTNET_API_KEY e KSB_BINANCE_TESTNET_API_SECRET "
+            "(ksb secrets set, poi ksb unlock; in sviluppo: variabili d'ambiente)",
+            file=sys.stderr,
         )
         return 2
     configure_logging(level="WARNING", secrets=[key, secret])

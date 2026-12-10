@@ -1,4 +1,4 @@
-"""Configuration: YAML file for settings, environment variables for secrets.
+"""Configuration: YAML file for settings; secrets from the encrypted file or the environment.
 
 The YAML file holds no secrets and is validated strictly: an unknown key (a
 typo) is an error, not a silently ignored line. Decimal values are read from
@@ -321,7 +321,11 @@ def load_settings(path: str | Path) -> Settings:
 
 
 class Secrets(_Strict):
-    """Secrets, from environment variables only: never logged, never written to repo files."""
+    """Secrets: never logged, never written to repo files.
+
+    They come from the unlocked copy of the encrypted secrets file
+    (ksb.security.unlocked) or, in development, from environment variables.
+    """
 
     database_url: SecretStr
     binance_api_key: SecretStr | None = None
@@ -334,7 +338,13 @@ class Secrets(_Strict):
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Secrets:
-        env = os.environ if environ is None else environ
+        """Development: environment variables. The keys of the real account are not read
+        here: they come only from the encrypted file, which is never in clear on disk."""
+        return cls.from_mapping(os.environ if environ is None else environ, live_keys=False)
+
+    @classmethod
+    def from_mapping(cls, env: Mapping[str, str], *, live_keys: bool) -> Secrets:
+        """The secrets in ``env`` (names as the environment variables of .env.example)."""
         prefix = "KSB_PROVIDER_"
         providers = {
             key[len(prefix) : -len("_SECRET")].lower(): SecretStr(value)
@@ -351,8 +361,8 @@ class Secrets(_Strict):
             raise ValueError("KSB_DATABASE_URL is not set")
         return cls(
             database_url=SecretStr(url),
-            binance_api_key=get("KSB_BINANCE_API_KEY"),
-            binance_api_secret=get("KSB_BINANCE_API_SECRET"),
+            binance_api_key=get("KSB_BINANCE_API_KEY") if live_keys else None,
+            binance_api_secret=get("KSB_BINANCE_API_SECRET") if live_keys else None,
             binance_testnet_api_key=get("KSB_BINANCE_TESTNET_API_KEY"),
             binance_testnet_api_secret=get("KSB_BINANCE_TESTNET_API_SECRET"),
             telegram_bot_token=get("KSB_TELEGRAM_BOT_TOKEN"),

@@ -19,8 +19,8 @@ from sqlalchemy.exc import OperationalError
 
 from ksb import cli
 from ksb.config.settings import load_settings
-from ksb.core.enums import CapitalEventKind, Mode, SignalStatus
-from ksb.db.models import CapitalEvent, SignalRecord
+from ksb.core.enums import CapitalEventKind, Mode, PositionSide, PositionStatus, SignalStatus
+from ksb.db.models import CapitalEvent, Position, SignalRecord
 from ksb.db.session import Database, system_state
 from ksb.execution.adapters.base import Balance, ExchangeUnavailable
 from ksb.runtime import admin, factory
@@ -97,18 +97,20 @@ def test_without_a_database_url_nothing_runs(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("KSB_DATABASE_URL", raising=False)
+    monkeypatch.setattr(cli, "configure_logging", lambda **_: None)
 
     assert cli.main(["status"]) == cli.EXIT_REFUSED
     assert "KSB_DATABASE_URL" in capsys.readouterr().err
 
 
-def test_db_init_then_status(db_url: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["db", "init"]) == 0
-    assert cli.main(["db", "init"]) == 0  # again: nothing changes
+def test_db_upgrade_then_status(db_url: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["db", "upgrade"]) == 0
+    assert cli.main(["db", "init"]) == 0  # the old name still works; again: nothing changes
     assert cli.main(["status"]) == 0
 
     out = capsys.readouterr().out
-    assert "Database pronto. Modalità: paper." in out
+    assert "Database creato (revisione 0001). Modalità: paper." in out
+    assert "Database già aggiornato (revisione 0001). Modalità: paper." in out
     assert "Modalità: paper" in out and "Nuovi ingressi: consentiti" in out
 
 
@@ -132,10 +134,117 @@ def test_the_mode_changes_only_with_the_engine_stopped(
 
     assert cli.main(["mode", "testnet"]) == 0
     assert "paper → testnet" in capsys.readouterr().out
-    assert cli.main(["mode", "live"]) == cli.EXIT_REFUSED
+    assert cli.main(["mode", "live"]) == cli.EXIT_REFUSED  # no terminal to confirm it
+    assert "da un terminale" in capsys.readouterr().err
     with db.transaction() as s:
         assert system_state(s).mode is Mode.TESTNET
     assert lock_for(db.engine, "engine").acquire()  # the command released the lock
+
+
+class Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _live_checks(monkeypatch: pytest.MonkeyPatch, refusal: str | None = None) -> list[Mode]:
+    checked: list[Mode] = []
+
+    def mode_check(*_args: Any) -> Any:
+        def check(mode: Mode) -> None:
+            checked.append(mode)
+            if refusal is not None:
+                raise factory.StartupRefused(refusal)
+
+        return check
+
+    monkeypatch.setattr(factory, "mode_check", mode_check)
+    monkeypatch.setattr(factory, "live_exchange", lambda *_: FakeAccount("2500"))
+    monkeypatch.setattr("sys.stdin", Terminal())
+    return checked
+
+
+def test_live_is_checked_then_confirmed_twice_at_the_terminal(
+    db: Database, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_mode(db, Mode.TESTNET)
+    checked = _live_checks(monkeypatch)
+    answers = iter(["live", "no", "LIVE", " Denaro Reale "])
+    prompts: list[str] = []
+
+    def typed(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", typed)
+
+    assert cli.main(["mode", "live"]) == 0  # the second confirmation was not given
+    out = capsys.readouterr().out
+    assert "Saldo libero sul conto: 2.500 USDC" in out and "denaro reale" in out
+    assert "Annullato: la modalità resta testnet." in out
+    with db.transaction() as s:
+        assert system_state(s).mode is Mode.TESTNET
+
+    assert cli.main(["mode", "live"]) == 0
+    out = capsys.readouterr().out
+    assert "Modalità cambiata: testnet → live." in out
+    assert "Capitale (live): assegnato 0,00 USDC" in out
+    assert "ksb capital deposit" in out
+    assert checked == [Mode.LIVE, Mode.LIVE]
+    assert (
+        prompts
+        == [
+            "Prima conferma: scrivi 'live': ",
+            "Seconda conferma: scrivi 'denaro reale': ",
+        ]
+        * 2
+    )
+    with db.transaction() as s:
+        assert system_state(s).mode is Mode.LIVE
+    assert lock_for(db.engine, "engine").acquire()
+
+
+def test_live_is_refused_before_any_question_when_a_check_fails(
+    db: Database, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checked = _live_checks(monkeypatch, refusal="chiave API di Binance non sicura: prelievi")
+    monkeypatch.setattr("builtins.input", lambda _prompt: pytest.fail("asked"))
+
+    assert cli.main(["mode", "live"]) == cli.EXIT_REFUSED
+    assert "prelievi" in capsys.readouterr().err
+    assert checked == [Mode.LIVE]
+
+    with db.transaction() as s:
+        s.add(
+            Position(
+                mode=Mode.PAPER,
+                venue="paper",
+                strategy="trend",
+                symbol="BTC/USDC",
+                side=PositionSide.LONG,
+                status=PositionStatus.OPEN,
+                quantity=D("0.01"),
+            )
+        )
+    assert cli.main(["mode", "live"]) == cli.EXIT_REFUSED
+    assert "1 posizioni" in capsys.readouterr().err
+    assert checked == [Mode.LIVE]  # nothing open is the first condition
+    with db.transaction() as s:
+        assert system_state(s).mode is Mode.PAPER
+
+
+def test_a_live_deposit_reads_the_real_account(
+    db: Database, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_mode(db, Mode.LIVE)
+    monkeypatch.setattr(factory, "live_exchange", lambda *_: FakeAccount("800"))
+    monkeypatch.setattr(factory, "testnet_exchange", lambda *_: pytest.fail("testnet"))
+
+    assert cli.main(["capital", "deposit", "500", "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "in modalità live" in out and "Saldo libero di USDC sul conto: 800" in out
+    with db.transaction() as s:
+        assert s.scalars(select(CapitalEvent.mode)).all() == [Mode.LIVE]
 
 
 def test_a_deposit_reads_the_free_balance_and_records_the_capital(
@@ -168,10 +277,6 @@ def test_capital_moves_are_confirmed_on_the_terminal(
 
     monkeypatch.setattr("sys.stdin", io.StringIO())  # no terminal: --yes is needed
     assert cli.main(["capital", "deposit", "100"]) == cli.EXIT_REFUSED
-
-    class Terminal(io.StringIO):
-        def isatty(self) -> bool:
-            return True
 
     monkeypatch.setattr("sys.stdin", Terminal())
     answers = iter(["no", "si"])
@@ -261,10 +366,10 @@ def test_the_verdict_is_awaited_for_a_while(db: Database) -> None:
 def test_an_engine_that_must_not_start_exits_with_the_refusal_code(
     db: Database, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _set_mode(db, Mode.LIVE)
+    _set_mode(db, Mode.LIVE)  # the real account's keys are never read from the environment
 
     assert cli.main(["engine"]) == cli.EXIT_REFUSED
-    assert "pre-live" in capsys.readouterr().err
+    assert "KSB_BINANCE_API_KEY" in capsys.readouterr().err
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # handlers given back
 
 
@@ -321,7 +426,9 @@ def test_logging_is_set_up_with_every_secret_to_hide(
 
     cli.main(["db", "init"])
 
-    assert {"123456:telegram-token", "testnet-secret-value"} <= set(calls[0]["secrets"])
+    # First without secrets (to log while waiting for them), then with every one of them.
+    assert calls[0]["secrets"] == []
+    assert {"123456:telegram-token", "testnet-secret-value"} <= set(calls[-1]["secrets"])
 
 
 # ---------------------------------------------------------------------- processes
